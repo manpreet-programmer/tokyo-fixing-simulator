@@ -16,11 +16,13 @@ cannot see prices that had not printed yet.
 from __future__ import annotations
 
 from bisect import bisect_right
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from . import accounting
 from . import calendar_utils as cal
+from . import quality as quality_mod
+from . import variants as variants_mod
 from .config import PIP_SIZE_USDJPY
 from .csvdata import Candle
 
@@ -37,7 +39,13 @@ def _covering_index(times: list[datetime], candles: list[Candle], when: datetime
 
 
 def run_backtest(candles: list[Candle], meta: dict[str, Any], settings: dict[str, Any],
-                 label: str = "") -> dict[str, Any]:
+                 label: str = "", variant: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run the strategy. With no `variant` this is exactly the original rule.
+
+    A `variant` is a dict of toggles from `app/variants.py`; it is applied on
+    top of the same candles and the same costs, and the result is labelled
+    "variant, not a discovery".
+    """
     if not candles:
         raise ValueError("No candles supplied.")
 
@@ -47,6 +55,12 @@ def run_backtest(candles: list[Candle], meta: dict[str, Any], settings: dict[str
     commission = float(settings["commission_usd"])
     stop_pct = float(settings["stop_loss_pct"]) / 100.0
     notional_fraction = float(settings["notional_fraction"])
+
+    toggles = variants_mod.normalise(variant) if variant else dict(variants_mod.DEFAULT_TOGGLES)
+    variant_active = not variants_mod.is_default(toggles)
+    if variant_active and toggles["stop_loss_pct"] != variants_mod.DEFAULT_TOGGLES["stop_loss_pct"]:
+        stop_pct = float(toggles["stop_loss_pct"]) / 100.0
+    variant_skips: list[dict[str, Any]] = []
 
     # index candles by Tokyo date
     by_day: dict[date, list[Candle]] = {}
@@ -93,6 +107,30 @@ def run_backtest(candles: list[Candle], meta: dict[str, Any], settings: dict[str
         p955 = rows[i_955].open
         p1030 = rows[i_1030].open
 
+        # --- variant: trade-1 exit time (trade 2 enters at the same instant) -- #
+        i_exit = i_955
+        if variant_active and toggles["t1_exit_time"] != "09:55":
+            hh, mm = toggles["t1_exit_time"].split(":")
+            alt = _covering_index(times, rows, cal.at_tokyo(d, time(int(hh), int(mm))), interval)
+            if alt is None or alt <= i_930 or alt >= i_1030:
+                skipped.append({
+                    "date": d.isoformat(),
+                    "reason": f"Variant exit time {toggles['t1_exit_time']} has no usable candle "
+                              "between 09:30 and 10:30 - day skipped.",
+                })
+                continue
+            i_exit = alt
+        p_exit = rows[i_exit].open
+
+        # --- variant: entry filter for trade 1, using candles up to 09:30 only #
+        entry_allowed = True
+        filter_detail = ""
+        if variant_active and toggles["entry_filter"] != "none":
+            entry_allowed, filter_detail = variants_mod.evaluate_entry_filter(
+                rows[: i_930 + 1], times[: i_930 + 1], i_930, toggles["entry_filter"])
+            if not entry_allowed:
+                variant_skips.append({"date": d.isoformat(), "trade": "T1", "detail": filter_detail})
+
         # Directional observations are recorded even when a trade is stopped out.
         movements.append({
             "date": d.isoformat(),
@@ -110,15 +148,27 @@ def run_backtest(candles: list[Candle], meta: dict[str, Any], settings: dict[str
             "balance_before": balance,
             "trades": [],
             "warnings": [],
+            "variant_skips": [],
         }
         session_net = 0.0
         session_gross = 0.0
         session_costs = 0.0
+        t1_stopped = False
 
         for trade_label, direction, entry_idx, exit_idx, entry_mid, exit_mid in (
-            ("T1", accounting.BUY, i_930, i_955, p930, p955),
-            ("T2", accounting.SHORT, i_955, i_1030, p955, p1030),
+            ("T1", accounting.BUY, i_930, i_exit, p930, p_exit),
+            ("T2", accounting.SHORT, i_exit, i_1030, p_exit, p1030),
         ):
+            if trade_label == "T1" and not entry_allowed:
+                session["variant_skips"].append({"trade": "T1", "detail": filter_detail})
+                continue
+            if trade_label == "T2" and variant_active and toggles["skip_t2_if_t1_stopped"] and t1_stopped:
+                session["variant_skips"].append({
+                    "trade": "T2", "detail": "trade 1 was stopped out, so trade 2 is skipped by the variant",
+                })
+                variant_skips.append({"date": d.isoformat(), "trade": "T2",
+                                      "detail": "trade 1 stopped out"})
+                continue
             notional = min(balance * notional_fraction, balance)
             entry_fill = accounting.entry_fill_price(direction, entry_mid, spread_px, slip_px)
             stop = accounting.stop_price(direction, entry_fill, stop_pct)
@@ -169,6 +219,8 @@ def run_backtest(candles: list[Candle], meta: dict[str, Any], settings: dict[str
             }
             trade_records.append({**trade, "date": d.isoformat()})
             session["trades"].append(trade)
+            if trade_label == "T1" and exit_reason.startswith("stop"):
+                t1_stopped = True
             session_net += pnl["net_pl"]
             session_gross += pnl["gross_pl"]
             session_costs += pnl["total_costs"]
@@ -272,6 +324,24 @@ def run_backtest(candles: list[Candle], meta: dict[str, Any], settings: dict[str
         "equity_curve": equity,
         "sessions": sessions[-400:],
         "skipped_dates": skipped,
+        "variant": {
+            "active": variant_active,
+            "is_default": not variant_active,
+            "label": "variant, not a discovery" if variant_active else "original rule",
+            "toggles": toggles,
+            "described": variants_mod.describe(toggles),
+            "skipped_by_variant": variant_skips,
+            "look_ahead": {
+                "entry_filter": toggles["entry_filter"],
+                "condition": variants_mod.FILTER_CONDITIONS.get(toggles["entry_filter"]),
+                "uses_data_until": "09:30 Asia/Tokyo" if toggles["entry_filter"] != "none" else None,
+                "reads_after_decision": False,
+            },
+        },
+        "data_quality": quality_mod.summarise_for_dates(
+            quality_mod.score_days(candles, interval),
+            [s["tokyo_date"] for s in sessions],
+        ),
         "notes": [
             "Historical results and live simulation results are stored and shown separately.",
             "Entries and exits use only the candle covering that instant; the stop is checked on "

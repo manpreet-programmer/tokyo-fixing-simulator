@@ -90,6 +90,7 @@ class Engine:
         self.state: str = STATE_NOT_SETTLEMENT
         self.state_detail: str = ""
         self._last_seen_ts: datetime | None = None
+        self._last_tape_ts: datetime | None = None
         self._last_gap_warned = False
         self._last_step_now: datetime | None = None
         self._load_today()
@@ -181,6 +182,10 @@ class Engine:
             )
             return
 
+        # Record the tick tape (feature 9) for the 09:20-10:40 Tokyo window.
+        # One small insert per new tick; it does not block the state machine.
+        self._record_tape(today)
+
         schedule = cal.session_schedule(today)
         holiday = self._holiday_reason(today)
         if holiday and not self.session:
@@ -260,6 +265,29 @@ class Engine:
         # keep the persisted session row in step with the live state label
         s["state"] = self.state
         self._maybe_save()
+
+    # ------------------------------------------------------------------ #
+    def _record_tape(self, today) -> None:
+        """Append the tick the engine just received to the tick tape.
+
+        Only inside 09:20-10:40 Asia/Tokyo on a settlement date, and only once
+        per tick timestamp. The tape is what the Rewind tab plays back.
+        """
+        tick = self.market.tick()
+        if tick is None:
+            return
+        tokyo_tick = tick.ts.astimezone(cal.TOKYO)
+        minutes = tokyo_tick.hour * 60 + tokyo_tick.minute
+        if not (9 * 60 + 20 <= minutes <= 10 * 60 + 40):
+            return
+        if self._last_tape_ts is not None and tick.ts == self._last_tape_ts:
+            return
+        self._last_tape_ts = tick.ts
+        try:
+            storage.record_tick(self.mode, tokyo_tick.date().isoformat(),
+                                tick.ts.isoformat(), tick.price, tick.source)
+        except Exception as exc:  # recording must never stop the strategy
+            print(f"[tape] could not record tick: {exc!r}")
 
     # ------------------------------------------------------------------ #
     def _holiday_reason(self, d) -> str | None:

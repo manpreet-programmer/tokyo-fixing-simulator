@@ -36,7 +36,7 @@ Requirements: Python 3.10+ (tested on 3.12), and the four packages in
 Check the install without touching your own data:
 
 ```bash
-python scripts/selftest.py    # 69 assertions: calendar, cost model, backtester, state machine
+python scripts/selftest.py    # 152 assertions: calendar, costs, backtester, state machine, and the nine v1.1 features
 ```
 
 ---
@@ -273,18 +273,36 @@ app/backtest.py         historical backtester and metrics
 app/analysis.py         the six questions and comparison
 app/report.py           per-session written report
 app/csvdata.py          CSV candle loader
-app/storage.py          SQLite persistence
+app/storage.py          SQLite persistence (sessions, settings, backtests, tick tape)
 app/server.py           FastAPI routes + WebSocket
+app/audit.py            feature 1: blindfold audit payload
+app/variants.py         feature 2: variant toggles + look-ahead-safe entry filter
+app/stats.py            feature 3: Wilson / bootstrap intervals, sample-size maths
+app/costs.py            feature 4: cost sweep and breakeven
+app/quality.py          feature 7: per-day data-quality score
+app/history_download.py feature 7: Twelve Data downloader (shared with the CLI)
+app/seasonality.py      feature 8: heatmap + average path
+app/rewind.py           feature 9: tick-tape timeline
+app/reportcard.py       feature 10: printable one-page report card
 static/                 dashboard (plain HTML/CSS/JS, no CDNs)
 scripts/selftest.py     verification suite
-scripts/fetch_history.py    real historical data downloader
+scripts/fetch_history.py    real historical data downloader (CLI)
 scripts/make_synthetic_sample.py  regenerates the synthetic sample
 data/holidays.txt       optional market holiday list
+data/backtests/         copy of the CSV each backtest ran on (git-ignored)
+data/history/           CSVs downloaded by "Get real history" (git-ignored)
 ```
 
 API: `GET /api/state`, `GET /api/analysis`, `GET /api/sessions`, `GET /api/sessions.csv`,
 `POST /api/backtest`, `POST /api/backtest/sample`, `POST /api/settings`,
 `POST /api/feed/restart`, `POST /api/sessions/clear`, `GET /api/health`, `WS /ws`.
+
+Added in v1.1: `GET /api/audit/days`, `GET /api/audit/{source}/{date}?reveal=0|1`,
+`GET /api/variant/options`, `POST /api/variant`, `POST /api/costs`,
+`POST /api/history/download`, `GET /api/history/download/{job_id}`, `GET /api/history/files`,
+`GET /api/history/quality?file=`, `GET /api/quality/backtest`, `GET /api/seasonality`,
+`GET /api/rewind/days`, `GET /api/rewind/{mode}/{date}`,
+`GET /report-card/session/{mode}/{date}`, `GET /report-card/analysis`.
 
 ---
 
@@ -315,3 +333,60 @@ API: `GET /api/state`, `GET /api/analysis`, `GET /api/sessions`, `GET /api/sessi
 * Results from one or a handful of sessions say nothing about whether the pattern repeats.
   The analysis page says this every time until enough sessions exist.
 * Educational use only. Not investment advice. No orders are ever placed anywhere.
+
+---
+
+## 12. What v1.1 adds: nine features
+
+Every one of these reads observed data only. None of them asks you to type a price, pick a
+direction or predict anything; the engine still does the whole trade by itself. None of
+them changes the default strategy, the cost model or the "never invent a price" rule.
+
+| # | Feature | Tab | What it does |
+|---|---|---|---|
+| 1 | **Blindfold audit** | Audit | Pick a settlement day (backtest run, live or replay session) and see exactly what the engine had at 09:30:00. Rows after the decision are hidden until you press **Reveal the future**. Every row carries the timestamp of the quote used. |
+| 2 | **Variant lab** | Variant lab | Tick small rule changes (entry filter 09:00→09:30, skip trade 2 if trade 1 stopped, exit at 10:00 or 10:15, stop 0.3%) and re-run the same backtest on the same candles with the same costs, side by side with the original rule. Result is labelled *variant, not a discovery*. |
+| 3 | **Does it really work?** | Analysis | 95% range for the hit rate (Wilson) and for the mean net per trade (seeded bootstrap), one plain sentence each, and how many settlement days would be needed before the range is narrow enough to judge. A range is not a forecast. |
+| 4 | **Cost slider and breakeven** | Backtest, Analysis | "What if costs were…": sliders for spread and slippage re-run the same backtest server-side, show net P/L and the **breakeven spread** (the spread at which net = 0), with a net-vs-spread chart from 0 to 5 pips. |
+| 5 | **War room** | header button | Full-screen live view for the 05:50–07:10 IST window: giant Tokyo clock, countdown, the four session events as a checklist, live price, open position with unrealised P/L. WebAudio beep and optional browser notification on session start, missed entry, stale feed and session completion; mute button. Reads the same snapshot as the dashboard. |
+| 7 | **Get real history** | Backtest | Downloads real 5-minute USD/JPY candles from Twelve Data for a date range into `data/history/`, then scores every day (bars present vs expected in 09:20–10:40, missing bars, gaps, decision candles) with a good / ok / poor badge. Without an API key it stops and says so. |
+| 8 | **Seasonality heatmap** | Seasonality | Average move 09:30→09:55 and 09:55→10:30 in pips, by month, weekday, year and across all days (not just settlement dates), plus the average path 09:00→11:00 in 5-minute steps with a ±1 sd band. Labelled *description, not proof*. |
+| 9 | **Tick-tape rewind** | Rewind | The engine records every tick it receives between 09:20 and 10:40 Tokyo into the `ticks` table. Pick a recorded day, press Play and watch the day again with the tick tape scrolling and the decisions appearing as they happened. Labelled *recorded, not live*. |
+| 10 | **One-page report card** | session detail, Analysis | A print-ready single HTML page (inline CSS, no external assets) with the date, settlement status, the four prices, both trades, costs, balance before/after, the two expected movements, the verdict and the "one session proves nothing" line. Save as PDF through the browser's print dialog. |
+
+### Where the new code lives
+
+| Feature | Module | Routes | Storage |
+|---|---|---|---|
+| 1 | `app/audit.py` | `GET /api/audit/days`, `GET /api/audit/{source}/{date}?reveal=0|1` | reads backtest sessions, stored sessions, tick tape |
+| 2 | `app/variants.py` + `run_backtest(..., variant=)` | `GET /api/variant/options`, `POST /api/variant` | re-reads `data/backtests/<run_id>.csv` |
+| 3 | `app/stats.py` + `app/analysis.py` | inside `GET /api/analysis` (`confidence`) | none |
+| 4 | `app/costs.py` | `POST /api/costs` | re-reads the run's CSV |
+| 5 | `static/index.html`, `static/app.js`, `static/style.css` | none (same snapshot) | none |
+| 7 | `app/quality.py`, `app/history_download.py` | `POST /api/history/download`, `GET /api/history/download/{job_id}`, `GET /api/history/files`, `GET /api/history/quality?file=`, `GET /api/quality/backtest` | `data/history/*.csv`; `data_quality` block on every backtest result |
+| 8 | `app/seasonality.py` | `GET /api/seasonality` | re-reads the run's CSV |
+| 9 | `app/rewind.py` + `app/engine.py` (`_record_tape`) | `GET /api/rewind/days`, `GET /api/rewind/{mode}/{date}` | new table `ticks(mode, tokyo_date, ts, price, source)`, unique on (mode, date, ts) |
+| 10 | `app/reportcard.py` | `GET /report-card/session/{mode}/{date}`, `GET /report-card/analysis` | none |
+
+New table:
+
+```sql
+CREATE TABLE ticks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mode TEXT NOT NULL, tokyo_date TEXT NOT NULL, ts TEXT NOT NULL, price REAL NOT NULL, source TEXT
+);
+CREATE UNIQUE INDEX idx_ticks_unique ON ticks(mode, tokyo_date, ts);
+```
+
+### What is checked and what is not
+
+* The selftest grows from 69 to **152 assertions**. The new ones include: the audit payload
+  contains no row after the decision time unless revealed; the variant filter's answer is
+  unchanged when every later candle is mutated; the default variant equals the original run
+  exactly; with zero spread and zero slippage net equals gross exactly; a holed settlement day
+  is scored poor and the backtest warns; replaying a recorded tape reproduces the stored
+  session's entries and exits; the report card contains no external links.
+* Not tested: the Twelve Data download itself (no network or key in the build sandbox), the
+  war-room notification permission prompt, and the WebAudio beep on a real speaker.
+
+---

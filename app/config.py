@@ -13,8 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 APP_NAME = "Tokyo Fixing Strategy Simulator"
-APP_VERSION = "1.0.0"
-BUILD_STAMP = "build 1.0.0 - 2026-12-17"
+APP_VERSION = "1.1.0"
+BUILD_STAMP = "build 1.1.0 - 2026-12-24"
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("TFS_DATA_DIR", str(BASE_DIR / "data")))

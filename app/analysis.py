@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import calendar_utils as cal
+from . import stats as stats_mod
 
 
 def _trade_prices(trade: dict[str, Any]) -> tuple[float | None, float | None]:
@@ -234,12 +235,29 @@ def build_analysis(live_sessions: list[dict[str, Any]],
         },
     ]
 
+    live_nets = _trade_nets_from_sessions(live_sessions)
+    replay_nets = _trade_nets_from_sessions(replay_sessions)
+    bt_nets = _trade_nets_from_backtest(backtest) if backtest else []
+
+    confidence = {
+        "live": stats_mod.build_confidence(live_stats["both"], live_stats["measured_sessions"],
+                                            live_nets, "sessions", "trades"),
+        "replay": stats_mod.build_confidence(replay_stats["both"], replay_stats["measured_sessions"],
+                                              replay_nets, "sessions", "trades"),
+        "backtest": (stats_mod.build_confidence(bt_stats["both"], bt_stats["measured_sessions"],
+                                                 bt_nets, "settlement days", "trades")
+                     if bt_stats else None),
+        "note": ("Computed only from the stored sessions and the latest backtest run. "
+                 "A range of uncertainty is not a forecast."),
+    }
+
     return {
         "today_date": today,
         "live": live_stats,
         "today": today_stats,
         "replay": replay_stats,
         "backtest": bt_stats,
+        "confidence": confidence,
         "questions": questions,
         "verdicts": (_verdict(live_stats, "Live simulation")
                      + (_verdict(bt_stats, f"Backtest ({bt_stats['label']})") if bt_stats else [])
@@ -251,3 +269,23 @@ def build_analysis(live_sessions: list[dict[str, Any]],
             "many sessions are needed before any conclusion is reasonable.",
         ],
     }
+
+
+def _trade_nets_from_sessions(sessions: list[dict[str, Any]]) -> list[float]:
+    nets: list[float] = []
+    for s in sessions:
+        if s.get("state") != "SESSION_COMPLETED":
+            continue
+        for t in s.get("trades") or []:
+            if t.get("net_pl") is not None:
+                nets.append(float(t["net_pl"]))
+    return nets
+
+
+def _trade_nets_from_backtest(backtest: dict[str, Any]) -> list[float]:
+    nets: list[float] = []
+    for s in backtest.get("sessions") or []:
+        for t in s.get("trades") or []:
+            if t.get("net_pl") is not None:
+                nets.append(float(t["net_pl"]))
+    return nets
