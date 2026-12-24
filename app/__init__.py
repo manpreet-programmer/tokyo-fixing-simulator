@@ -1,6 +1,3 @@
-"""Tokyo Fixing Strategy Simulator - an educational virtual-trading sandbox.
+"""Tokyo Fixing Sim — local USD/JPY fixing research & virtual simulation."""
 
-No brokerage connection, no orders, no real money. See README.md.
-"""
-__all__ = ["config", "calendar_utils", "csvdata", "storage", "market", "engine",
-           "accounting", "backtest", "analysis", "report"]
+__version__ = "2.0.0"

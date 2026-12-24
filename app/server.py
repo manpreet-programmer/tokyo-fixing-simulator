@@ -1,639 +1,731 @@
-"""FastAPI server: dashboard, REST API and a WebSocket push channel.
+"""FastAPI server for Tokyo Fixing Sim."""
 
-Run with:  python run.py     (or: uvicorn app.server:app --port 8770)
-"""
 from __future__ import annotations
 
 import asyncio
 import csv
 import io
 import json
-import threading
-import uuid
+import logging
+from collections import deque
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
-from . import analysis as analysis_mod
-from . import audit as audit_mod
-from . import backtest as backtest_mod
-from . import calendar_utils as cal
-from . import costs as costs_mod
-from . import history_download as history_mod
-from . import quality as quality_mod
-from . import reportcard as reportcard_mod
-from . import rewind as rewind_mod
-from . import seasonality as seasonality_mod
-from . import storage
-from . import variants as variants_mod
-from .config import (APP_NAME, APP_VERSION, BUILD_STAMP, DATA_DIR, SAMPLE_DIR, STATIC_DIR,
-                     load_env_config)
-from .csvdata import load_candles
-from .engine import Engine
-from .market import MarketService
+from app import __version__
+from app.accounting import summarize_trades_metrics
+from app.analysis import analyze_sessions
+from app.audit import build_blindfold_audit, list_auditable_dates
+from app.backtest import run_backtest
+from app.config import (
+    HISTORY_DIR,
+    SAMPLE_CSV_PATH,
+    SETTINGS_RULES,
+    STATIC_DIR,
+    UTC,
+    load_config,
+)
+from app.csvdata import Dataset, load_csv_file, parse_csv_text
+from app.engine import TradingEngine, build_now_strip
+from app.history_download import fetch_twelvedata_history
+from app.market import MarketFeed, create_feed
+from app.report import render_report_card_html
+from app.rewind import replay_tick_tape
+from app.seasonality import compute_seasonality
+from app.storage import Storage
+from app.variants import AVAILABLE_VARIANTS, run_variant_comparison
 
-ENV = load_env_config()
-MARKET = MarketService(ENV)
-# Replay sessions are stored in their own bucket so they never mix with live ones.
-ENGINE = Engine(MARKET, ENV, mode="replay" if ENV.data_source == "replay" else "live")
+log = logging.getLogger(__name__)
 
-_broadcast_lock = threading.Lock()
+
+class AppRuntime:
+    """Holds live application singletons."""
+
+    def __init__(self) -> None:
+        self.cfg = load_config()
+        self.storage = Storage(self.cfg.db_path)
+        self.feed: MarketFeed = create_feed(self.cfg)
+        self.engine = TradingEngine(
+            storage=self.storage,
+            mode=self.cfg.book_mode,
+            stale_threshold_s=self.cfg.stale_threshold_s,
+            entry_grace_s=self.cfg.entry_grace_s,
+            holidays_path=self.cfg.holidays_path,
+            record_ticks=True,
+        )
+        self.ws_clients: dict[WebSocket, str] = {}
+        self.active_dataset: Dataset | None = None
+        self.last_backtest: dict | None = None
+        self._event_seq: int = 0
+        self._event_log: deque[dict[str, Any]] = deque(maxlen=40)
+        self._loop_task: asyncio.Task | None = None
+        self._stop_event: asyncio.Event | None = None
+
+    def _drain_engine_events(self) -> None:
+        for evt in self.engine.pop_events():
+            self._event_seq += 1
+            evt_with_id = dict(evt)
+            evt_with_id["seq"] = self._event_seq
+            self._event_log.append(evt_with_id)
+
+    def ensure_sample_dataset(self) -> Dataset | None:
+        if self.active_dataset is not None:
+            return self.active_dataset
+        if SAMPLE_CSV_PATH.exists():
+            self.active_dataset = load_csv_file(SAMPLE_CSV_PATH, input_tz_name="UTC")
+        return self.active_dataset
+
+    def build_state_payload(self, tz_choice: str = "IST") -> dict:
+        now_utc = self.feed.current_time()
+        quote = self.feed.get_quote()
+        q_status = quote.to_status_dict(now_utc, self.cfg.stale_threshold_s)
+        settings = self.storage.get_settings()
+        mode = self.cfg.book_mode
+        sessions = self.storage.list_sessions(mode=mode)
+        metrics = summarize_trades_metrics(sessions, settings["starting_balance"])
+        today_sess = self.engine.current_session
+        now_strip = build_now_strip(
+            now_utc=now_utc,
+            state=self.engine.current_state,
+            quote_status=q_status,
+            holidays_path=self.cfg.holidays_path,
+            tz_choice=tz_choice,
+        )
+        self._drain_engine_events()
+        # Backtest summary for "Since you last looked" / empty-state awareness
+        all_sessions = self.storage.list_sessions()
+        latest_update = max(
+            (s.get("updated_at", "") for s in all_sessions), default=""
+        )
+        return {
+            "version": __version__,
+            "mode": mode,
+            "data_source": self.cfg.data_source,
+            "now_utc": now_utc.isoformat(),
+            "engine_state": self.engine.current_state,
+            "quote": q_status,
+            "now_strip": now_strip,
+            "today_session": today_sess,
+            "account": {
+                "starting_balance": settings["starting_balance"],
+                "balance": metrics["ending_balance"],
+                "today_net_pl": float(today_sess.get("net_pl", 0.0)) if today_sess else 0.0,
+                "today_gross_pl": float(today_sess.get("gross_pl", 0.0)) if today_sess else 0.0,
+                "today_costs": float(today_sess.get("costs", 0.0)) if today_sess else 0.0,
+                "total_net_pl": metrics["total_net_pl"],
+                "total_return_pct": metrics["total_return_pct"],
+                "completed_sessions": metrics["completed_sessions"],
+                "skipped_sessions": metrics["skipped_sessions"],
+            },
+            "settings": settings,
+            "has_api_key": bool(self.cfg.twelvedata_api_key),
+            "events": list(self._event_log),
+            "latest_session_update": latest_update,
+            "active_dataset_label": (
+                self.active_dataset.label if self.active_dataset else None
+            ),
+            "active_dataset_is_synthetic": (
+                self.active_dataset.is_synthetic if self.active_dataset else None
+            ),
+        }
+
+    async def broadcast_state(self) -> None:
+        if not self.ws_clients:
+            return
+        cache: dict[str, dict] = {}
+        dead: list[WebSocket] = []
+        for ws, tz_choice in list(self.ws_clients.items()):
+            try:
+                if tz_choice not in cache:
+                    cache[tz_choice] = self.build_state_payload(tz_choice=tz_choice)
+                await ws.send_json(cache[tz_choice])
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.ws_clients.pop(ws, None)
+
+    async def _engine_loop(self) -> None:
+        assert self._stop_event is not None
+        tick_count = 0
+        while not self._stop_event.is_set():
+            try:
+                now_utc = self.feed.current_time()
+                quote = self.feed.get_quote()
+                self.engine.step(now_utc, quote)
+                has_new = bool(self.engine.last_events)
+                self._drain_engine_events()
+                tick_count += 1
+                # Broadcast twice a second during replay/events, once per second otherwise
+                if self.ws_clients and (
+                    self.cfg.data_source == "replay"
+                    or has_new
+                    or tick_count % 2 == 0
+                ):
+                    await self.broadcast_state()
+            except Exception:
+                log.exception("Engine step error")
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+
+    async def startup(self) -> None:
+        self._stop_event = asyncio.Event()
+        await self.feed.start()
+        self.ensure_sample_dataset()
+        # Run one immediate step so state is populated before first request
+        now_utc = self.feed.current_time()
+        self.engine.step(now_utc, self.feed.get_quote())
+        self._loop_task = asyncio.create_task(self._engine_loop())
+
+    async def shutdown(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._loop_task is not None:
+            self._loop_task.cancel()
+            try:
+                await self._loop_task
+            except asyncio.CancelledError:
+                pass
+        await self.feed.stop()
+        self.storage.close()
+
+
+runtime = AppRuntime()
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    MARKET.start()
-    task = asyncio.create_task(_engine_loop())
-    yield
-    task.cancel()
-    MARKET.stop()
+async def lifespan(_app: FastAPI):
+    await runtime.startup()
+    try:
+        yield
+    finally:
+        await runtime.shutdown()
 
 
-async def _engine_loop() -> None:
-    while True:
-        try:
-            ENGINE.step(MARKET.clock())
-        except Exception as exc:  # keep the loop alive, surface the error in logs
-            print(f"[engine] step failed: {exc!r}")
-        await asyncio.sleep(0.5)
+app = FastAPI(title="Tokyo Fixing Sim", version=__version__, lifespan=lifespan)
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
+# ── Models ───────────────────────────────────────────────────────────────────
 
 
-# --------------------------------------------------------------------------- #
-# views
-# --------------------------------------------------------------------------- #
-def _snapshot() -> dict[str, Any]:
-    snap = ENGINE.snapshot(MARKET.clock())
-    snap["app"] = {"name": APP_NAME, "version": APP_VERSION, "build": BUILD_STAMP}
-    snap["env"] = {
-        "data_source": ENV.data_source,
-        "transport": ENV.td_transport if ENV.data_source == "twelvedata" else ENV.data_source,
-        "symbol": ENV.td_symbol,
-        "has_api_key": bool(ENV.td_api_key),
-        "poll_fast_seconds": ENV.poll_fast_seconds,
-        "poll_idle_seconds": ENV.poll_idle_seconds,
-        "stale_after_seconds": ENV.stale_after_seconds,
-        "entry_grace_seconds": ENV.entry_grace_seconds,
-        "replay_speed": ENV.replay_speed if ENV.data_source == "replay" else None,
-    }
-    return snap
+class RepriceRequest(BaseModel):
+    spread_pips: float
+    slippage_pips: float
+    commission: float | None = None
 
 
-@app.get("/api/state")
-def api_state() -> dict[str, Any]:
-    return _snapshot()
+class NoteRequest(BaseModel):
+    text: str
+
+
+class VariantRequest(BaseModel):
+    filter_prior_up: bool = False
+    skip_t2_if_t1_stopped: bool = False
+    t1_exit_1000: bool = False
+    stop_03: bool = False
+
+
+class ClearRequest(BaseModel):
+    mode: str = "all"
+
+
+class HistoryFetchRequest(BaseModel):
+    days: int = 30
+    load_into_backtest: bool = True
+
+
+# ── Static entry & health ────────────────────────────────────────────────────
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
 
 
 @app.get("/api/health")
-def api_health() -> dict[str, Any]:
-    status = MARKET.snapshot(MARKET.clock())
+def health() -> dict:
     return {
-        "ok": True,
-        "version": APP_VERSION,
-        "data_source": ENV.data_source,
-        "market_status": status["status"],
-        "price": status["price"],
-        "engine_state": ENGINE.snapshot(MARKET.clock())["state"],
-        "tokyo_time": cal.tokyo_now().isoformat(),
+        "status": "ok",
+        "version": __version__,
+        "mode": runtime.cfg.book_mode,
+        "data_source": runtime.cfg.data_source,
+        "has_api_key": bool(runtime.cfg.twelvedata_api_key),
     }
 
 
-@app.get("/api/version")
-def api_version() -> dict[str, Any]:
-    return {"name": APP_NAME, "version": APP_VERSION, "build": BUILD_STAMP}
+@app.get("/api/state")
+def get_state(tz: str = Query("IST")) -> dict:
+    return runtime.build_state_payload(tz_choice=tz)
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket, tz: str = Query("IST")) -> None:
+    await ws.accept()
+    tz_clean = tz.upper() if tz.upper() in ("TOKYO", "JST", "IST", "UTC") else "IST"
+    runtime.ws_clients[ws] = tz_clean
+    try:
+        await ws.send_json(runtime.build_state_payload(tz_choice=tz_clean))
+        while True:
+            msg = await ws.receive_text()
+            try:
+                parsed = json.loads(msg)
+                if isinstance(parsed, dict) and isinstance(parsed.get("tz"), str):
+                    cand = parsed["tz"].upper()
+                    if cand in ("TOKYO", "JST", "IST", "UTC"):
+                        runtime.ws_clients[ws] = cand
+                        await ws.send_json(runtime.build_state_payload(tz_choice=cand))
+            except ValueError:
+                pass
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        runtime.ws_clients.pop(ws, None)
+
+
+# ── Settings ─────────────────────────────────────────────────────────────────
 
 
 @app.get("/api/settings")
-def api_settings() -> dict[str, Any]:
-    return storage.get_settings()
+def get_settings() -> dict:
+    rules = {
+        k: {"min": v[0], "max": v[1], "label": v[2]}
+        for k, v in SETTINGS_RULES.items()
+    }
+    return {"settings": runtime.storage.get_settings(), "rules": rules}
 
 
 @app.post("/api/settings")
-async def api_settings_update(request: Request) -> dict[str, Any]:
-    payload = await request.json()
-    if not isinstance(payload, dict):
-        raise HTTPException(400, "Expected a JSON object of settings.")
+async def post_settings(payload: dict[str, Any]) -> dict:
     try:
-        return storage.update_settings(payload)
+        updated = runtime.storage.update_settings(payload)
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await runtime.broadcast_state()
+    return {"settings": updated}
 
 
-@app.post("/api/feed/restart")
-def api_feed_restart() -> dict[str, Any]:
-    MARKET.restart()
-    return {"ok": True, "feed": MARKET.snapshot()["feed"]}
+# ── Sessions & CSV export & Journal & Report Card ────────────────────────────
 
 
-# --------------------------------------------------------------------------- #
-# sessions
-# --------------------------------------------------------------------------- #
 @app.get("/api/sessions")
-def api_sessions(mode: str = Query("live", pattern="^(live|replay|all)$"),
-                 limit: int = 200) -> dict[str, Any]:
-    rows = storage.list_sessions(None if mode == "all" else mode, limit=limit)
-    return {"mode": mode, "count": len(rows), "sessions": rows}
-
-
-@app.get("/api/sessions/{mode}/{tokyo_date}")
-def api_session(mode: str, tokyo_date: str) -> dict[str, Any]:
-    row = storage.get_session(mode, tokyo_date)
-    if not row:
-        raise HTTPException(404, "No such session.")
-    return row
+def get_sessions(mode: str = Query("all")) -> dict:
+    sessions = runtime.storage.list_sessions(mode=None if mode == "all" else mode)
+    notes = runtime.storage.get_all_notes()
+    for s in sessions:
+        n = notes.get(s["tokyo_date"])
+        s["note"] = n["text"] if n else ""
+        s["note_updated_at"] = n["updated_at"] if n else None
+    return {"sessions": sessions, "mode": mode}
 
 
 @app.get("/api/sessions.csv")
-def api_sessions_csv(mode: str = Query("live", pattern="^(live|replay|all)$")) -> Response:
-    rows = storage.list_sessions(None if mode == "all" else mode, limit=5000)
+def get_sessions_csv(mode: str = Query("all")) -> Response:
+    sessions = runtime.storage.list_sessions(mode=None if mode == "all" else mode)
+    notes = runtime.storage.get_all_notes()
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow([
-        "mode", "tokyo_date", "state", "settlement", "balance_before", "balance_after",
-        "t1_status", "t1_entry_time", "t1_entry_price", "t1_exit_time", "t1_exit_price",
-        "t1_net_pl", "t2_status", "t2_entry_time", "t2_entry_price", "t2_exit_time",
-        "t2_exit_price", "t2_net_pl", "gross_pl", "costs", "net_pl", "warnings",
-    ])
-    for s in rows:
-        trades = s.get("trades") or [{}, {}]
+    writer.writerow(
+        [
+            "id",
+            "mode",
+            "tokyo_date",
+            "state",
+            "is_synthetic",
+            "balance_before_usd",
+            "balance_after_usd",
+            "gross_pl_usd",
+            "costs_usd",
+            "net_pl_usd",
+            "t1_status",
+            "t1_entry_mid",
+            "t1_exit_mid",
+            "t1_net_pl_usd",
+            "t1_exit_reason",
+            "t2_status",
+            "t2_entry_mid",
+            "t2_exit_mid",
+            "t2_net_pl_usd",
+            "t2_exit_reason",
+            "skip_reason",
+            "note",
+        ]
+    )
+    for s in sessions:
+        trades = s.get("trades", [])
         t1 = trades[0] if len(trades) > 0 else {}
         t2 = trades[1] if len(trades) > 1 else {}
-        writer.writerow([
-            s.get("mode"), s.get("tokyo_date"), s.get("state"), s.get("settlement"),
-            s.get("balance_before"), s.get("balance_after"),
-            t1.get("status"), t1.get("actual_entry"), t1.get("entry_mid"),
-            t1.get("actual_exit"), t1.get("exit_mid"), t1.get("net_pl"),
-            t2.get("status"), t2.get("actual_entry"), t2.get("entry_mid"),
-            t2.get("actual_exit"), t2.get("exit_mid"), t2.get("net_pl"),
-            s.get("gross_pl"), s.get("costs"), s.get("net_pl"),
-            " | ".join(s.get("warnings") or []),
-        ])
-    filename = f"tokyo-fixing-sessions-{mode}.csv"
+        note = notes.get(s["tokyo_date"], {}).get("text", "")
+        writer.writerow(
+            [
+                s.get("id", ""),
+                s.get("mode", ""),
+                s.get("tokyo_date", ""),
+                s.get("state", ""),
+                s.get("is_synthetic", False),
+                f"{float(s.get('balance_before', 0)):.2f}",
+                f"{float(s.get('balance_after', 0)):.2f}",
+                f"{float(s.get('gross_pl', 0)):.4f}",
+                f"{float(s.get('costs', 0)):.4f}",
+                f"{float(s.get('net_pl', 0)):.4f}",
+                t1.get("status", ""),
+                t1.get("entry_mid", ""),
+                t1.get("exit_mid", ""),
+                t1.get("net_pl", ""),
+                t1.get("exit_reason", ""),
+                t2.get("status", ""),
+                t2.get("entry_mid", ""),
+                t2.get("exit_mid", ""),
+                t2.get("net_pl", ""),
+                t2.get("exit_reason", ""),
+                s.get("skip_reason", ""),
+                note,
+            ]
+        )
     return Response(
         content=buf.getvalue(),
-        media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="tokyo_fixing_sessions.csv"'},
     )
 
 
 @app.post("/api/sessions/clear")
-async def api_sessions_clear(request: Request) -> dict[str, Any]:
-    payload = await request.json()
-    if not payload.get("confirm"):
-        raise HTTPException(400, "Pass {\"confirm\": true} to delete stored sessions.")
-    mode = payload.get("mode", "replay")
-    if mode not in ("live", "replay", "all"):
-        raise HTTPException(400, "mode must be live, replay or all")
-    deleted = storage.delete_sessions(None if mode == "all" else mode)
-    if mode in ("live", "all"):
-        ENGINE.session = None
-        ENGINE.state = "NOT_SETTLEMENT"
-    return {"ok": True, "deleted": deleted}
-
-
-# --------------------------------------------------------------------------- #
-# backtest
-# --------------------------------------------------------------------------- #
-def _store_backtest(result: dict[str, Any], raw: bytes, label: str) -> dict[str, Any]:
-    """Save the run and a copy of the CSV it ran on (features 1, 2, 4, 8 re-read it)."""
-    run_id = str(uuid.uuid4())
+def clear_sessions(req: ClearRequest | None = None) -> dict:
+    mode = req.mode if req else "all"
     try:
-        result["source_csv"] = storage.save_backtest_csv(run_id, raw)
-    except OSError as exc:  # disk problem: keep the result, note that it cannot be re-read
-        result["source_csv"] = None
-        result["source_csv_error"] = str(exc)
-    result["run_id"] = storage.save_backtest(result, label, run_id=run_id)
-    result["run_created_at"] = datetime.now(timezone.utc).isoformat()
+        removed = runtime.storage.clear_sessions(mode=mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if mode in ("all", runtime.cfg.book_mode):
+        runtime.engine.current_session = None
+    return {"removed": removed, "mode": mode}
+
+
+@app.get("/api/sessions/{session_id}/report", response_class=HTMLResponse)
+def get_session_report_card(session_id: int) -> HTMLResponse:
+    sess = runtime.storage.get_session_by_id(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    note_row = runtime.storage.get_note(sess["tokyo_date"])
+    html_doc = render_report_card_html(
+        sess,
+        runtime.storage.get_settings(),
+        note_text=note_row["text"] if note_row else "",
+    )
+    return HTMLResponse(content=html_doc)
+
+
+@app.post("/api/notes/{tokyo_date}")
+def save_note(tokyo_date: str, req: NoteRequest) -> dict:
+    return runtime.storage.set_note(tokyo_date, req.text)
+
+
+# ── Backtest ─────────────────────────────────────────────────────────────────
+
+
+def _persist_backtest(result: dict) -> dict:
+    runtime.last_backtest = result
+    runtime.storage.replace_backtest_sessions(result["sessions"])
+    run_meta = runtime.storage.save_backtest_run(result["label"], result)
+    result["run_id"] = run_meta["id"]
+    result["run_created_at"] = run_meta["created_at"]
     return result
 
 
-def _run_backtest_file(path: str, tz: str, label: str = "") -> dict[str, Any]:
-    raw = Path(path).read_bytes()
-    candles, meta = load_candles(path, tz)
-    settings = storage.get_settings()
-    result = backtest_mod.run_backtest(candles, meta, settings, label=label)
-    return _store_backtest(result, raw, label or meta.get("file", ""))
+@app.post("/api/backtest/sample")
+def post_backtest_sample() -> dict:
+    if not SAMPLE_CSV_PATH.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Bundled sample CSV is missing. Run python scripts/make_synthetic_sample.py first.",
+        )
+    ds = load_csv_file(SAMPLE_CSV_PATH, input_tz_name="UTC")
+    runtime.active_dataset = ds
+    settings = runtime.storage.get_settings()
+    res = run_backtest(ds, settings, holidays_path=runtime.cfg.holidays_path)
+    return _persist_backtest(res)
 
 
 @app.post("/api/backtest")
-async def api_backtest(request: Request, filename: str = Query(""), tz: str = Query("UTC"),
-                       label: str = Query("")) -> dict[str, Any]:
-    content_type = (request.headers.get("content-type") or "").lower()
-    if "application/json" in content_type:
-        payload = await request.json()
-        path = payload.get("path") or ""
-        tz = payload.get("tz", tz)
-        label = payload.get("label", label)
-        if not path:
-            raise HTTPException(400, "Provide a file upload, or a JSON body with a 'path' to a local CSV.")
-        if not Path(path).exists():
-            raise HTTPException(400, f"File not found: {path}")
+async def post_backtest_upload(
+    file: UploadFile = File(...),
+    input_tz: str = Form("UTC"),
+    label: str = Form(""),
+) -> dict:
+    raw = await file.read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
         try:
-            return _run_backtest_file(path, tz, label)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
-    raw = await request.body()
-    if not raw:
-        raise HTTPException(400, "Empty upload.")
+            text = raw.decode("latin-1")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail="Could not decode CSV file as UTF-8 text."
+            ) from exc
     try:
-        candles, meta = load_candles(io.BytesIO(raw), tz)
-        meta["file"] = filename or "upload.csv"
+        ds = parse_csv_text(
+            text=text,
+            source_name=file.filename or "uploaded.csv",
+            input_tz_name=input_tz or "UTC",
+            explicit_label=label.strip() or None,
+        )
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    settings = storage.get_settings()
-    result = backtest_mod.run_backtest(candles, meta, settings, label=label or meta["file"])
-    return _store_backtest(result, raw, label or meta["file"])
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-
-@app.post("/api/backtest/sample")
-def api_backtest_sample(tz: str = Query("UTC")) -> dict[str, Any]:
-    sample = SAMPLE_DIR / "SYNTHETIC_usdjpy_5m_sample.csv"
-    if not sample.exists():
-        raise HTTPException(404, "Bundled sample file is missing.")
-    try:
-        return _run_backtest_file(str(sample), tz)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
+    runtime.active_dataset = ds
+    settings = runtime.storage.get_settings()
+    res = run_backtest(ds, settings, holidays_path=runtime.cfg.holidays_path)
+    return _persist_backtest(res)
 
 
 @app.get("/api/backtest/latest")
-def api_backtest_latest() -> dict[str, Any]:
-    latest = storage.latest_backtest()
-    if not latest:
-        return {"available": False}
-    latest["available"] = True
-    return latest
+def get_latest_backtest() -> dict:
+    if runtime.last_backtest is not None:
+        return {"backtest": runtime.last_backtest}
+    stored = runtime.storage.get_latest_backtest_run()
+    if stored is not None:
+        runtime.last_backtest = stored
+        return {"backtest": stored}
+    return {"backtest": None}
 
 
-# --------------------------------------------------------------------------- #
-# analysis
-# --------------------------------------------------------------------------- #
-@app.get("/api/analysis")
-def api_analysis() -> dict[str, Any]:
-    live = storage.list_sessions(mode="live", limit=5000)
-    replay = storage.list_sessions(mode="replay", limit=5000)
-    bt = storage.latest_backtest()
-    today = cal.tokyo_now(MARKET.clock()).date().isoformat()
-    return analysis_mod.build_analysis(live, replay, bt, today=today)
-
-
-# --------------------------------------------------------------------------- #
-# shared: reload the candles a backtest ran on
-# --------------------------------------------------------------------------- #
-def _run_and_candles(run_id: str | None) -> tuple[dict[str, Any], list[Any], dict[str, Any]]:
-    run = storage.get_backtest(run_id) if run_id else storage.latest_backtest()
-    if not run:
-        raise HTTPException(404, "No backtest run stored yet - run one on the Backtest tab first.")
-    path = storage.backtest_csv_path(run["run_id"])
-    if not path:
+@app.post("/api/backtest/reprice")
+def post_backtest_reprice(req: RepriceRequest) -> dict:
+    ds = runtime.ensure_sample_dataset()
+    if ds is None:
         raise HTTPException(
-            404,
-            "The CSV for this run is not stored (runs made before v1.1 kept no copy). "
-            "Run the backtest again to enable this.",
+            status_code=400,
+            detail="No dataset loaded. Upload a CSV or run the bundled sample backtest first.",
         )
-    tz = (run.get("dataset") or {}).get("default_tz", "UTC")
-    try:
-        candles, meta = load_candles(str(path), tz)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    return run, candles, meta
+    if req.spread_pips < 0 or req.spread_pips > 50:
+        raise HTTPException(status_code=400, detail="Spread must be between 0 and 50 pips.")
+    if req.slippage_pips < 0 or req.slippage_pips > 50:
+        raise HTTPException(status_code=400, detail="Slippage must be between 0 and 50 pips.")
+    settings = runtime.storage.get_settings()
+    settings["spread_pips"] = req.spread_pips
+    settings["slippage_pips"] = req.slippage_pips
+    if req.commission is not None:
+        if req.commission < 0 or req.commission > 500:
+            raise HTTPException(status_code=400, detail="Commission must be between $0 and $500.")
+        settings["commission"] = req.commission
+    return run_backtest(
+        ds,
+        settings,
+        holidays_path=runtime.cfg.holidays_path,
+        include_analysis=False,
+        include_baselines=False,
+    )
 
 
-# --------------------------------------------------------------------------- #
-# feature 1: blindfold audit
-# --------------------------------------------------------------------------- #
-@app.get("/api/audit/days")
-def api_audit_days() -> dict[str, Any]:
-    out: dict[str, Any] = {"backtest": None, "sessions": []}
-    bt = storage.latest_backtest()
-    if bt:
-        out["backtest"] = {
-            "run_id": bt["run_id"],
-            "label": bt.get("label"),
-            "dates": [s["tokyo_date"] for s in (bt.get("sessions") or [])],
-            "has_csv": storage.backtest_csv_path(bt["run_id"]) is not None,
-        }
-    tape = {d["tokyo_date"] + "|" + d["mode"]: d["ticks"] for d in storage.tick_days()}
-    for mode in ("live", "replay"):
-        for s in storage.list_sessions(mode=mode, limit=200):
-            if s.get("state") not in ("SESSION_COMPLETED", "SESSION_SKIPPED"):
-                continue
-            out["sessions"].append({
-                "mode": mode,
-                "tokyo_date": s["tokyo_date"],
-                "state": s.get("state"),
-                "ticks": tape.get(s["tokyo_date"] + "|" + mode, 0),
-            })
-    return out
+@app.get("/api/backtest/runs")
+def list_backtest_runs() -> dict:
+    return {"runs": runtime.storage.list_backtest_runs()}
 
 
-@app.get("/api/audit/{source}/{tokyo_date}")
-def api_audit(source: str, tokyo_date: str, reveal: int = 0) -> dict[str, Any]:
-    if source not in ("backtest", "live", "replay"):
-        raise HTTPException(400, "source must be backtest, live or replay")
-    try:
-        datetime.fromisoformat(tokyo_date)
-    except ValueError:
-        raise HTTPException(400, "date must be YYYY-MM-DD")
-    if source == "backtest":
-        run, candles, meta = _run_and_candles(None)
-        session = None
-        for s in run.get("sessions") or []:
-            if s.get("tokyo_date") == tokyo_date:
-                session = s
-                break
-        try:
-            return audit_mod.build_backtest_audit(
-                candles, float((meta or {}).get("interval_seconds") or 300),
-                tokyo_date, reveal=bool(reveal), session=session)
-        except ValueError as exc:
-            raise HTTPException(404, str(exc))
-    session = storage.get_session(source, tokyo_date)
-    if not session:
-        raise HTTPException(404, f"No stored {source} session for {tokyo_date}.")
-    ticks = storage.ticks_for_day(source, tokyo_date)
-    return audit_mod.build_session_audit(session, ticks, reveal=bool(reveal))
+# ── Analysis ─────────────────────────────────────────────────────────────────
 
 
-# --------------------------------------------------------------------------- #
-# feature 2: variant lab
-# --------------------------------------------------------------------------- #
-@app.get("/api/variant/options")
-def api_variant_options() -> dict[str, Any]:
+@app.get("/api/analysis")
+def get_analysis(mode: str = Query("backtest")) -> dict:
+    settings = runtime.storage.get_settings()
+    if mode == "backtest":
+        bt = runtime.last_backtest or runtime.storage.get_latest_backtest_run()
+        if bt is not None:
+            return {
+                "mode": "backtest",
+                "analysis": analyze_sessions(
+                    bt.get("sessions", []),
+                    starting_balance=float(
+                        bt.get("settings_used", {}).get(
+                            "starting_balance", settings["starting_balance"]
+                        )
+                    ),
+                    source_label=bt.get("label", "Backtest"),
+                    is_synthetic=bool(bt.get("is_synthetic", False)),
+                ),
+            }
+    sessions = runtime.storage.list_sessions(mode=None if mode == "all" else mode)
+    is_synth = mode == "replay" or any(bool(s.get("is_synthetic")) for s in sessions)
+    label = {
+        "live": "Live simulation book",
+        "replay": "Replay book (synthetic / offline)",
+        "backtest": "Backtest book",
+        "all": "All books combined",
+    }.get(mode, mode)
     return {
-        "defaults": variants_mod.DEFAULT_TOGGLES,
-        "options": variants_mod.OPTIONS,
-        "labels": {k: {str(kk): vv for kk, vv in v.items()} for k, v in variants_mod.LABELS.items()},
-        "note": "A variant is the same backtester with an extra condition. The original rule is never changed.",
-    }
-
-
-@app.post("/api/variant")
-async def api_variant(request: Request) -> dict[str, Any]:
-    payload = await request.json()
-    toggles = payload.get("toggles") or {}
-    try:
-        norm = variants_mod.normalise(toggles)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    run, candles, meta = _run_and_candles(payload.get("run_id"))
-    settings = run.get("settings") or storage.get_settings()
-    base = run.get("summary") or {}
-    result = backtest_mod.run_backtest(candles, meta, settings, label=run.get("label", ""),
-                                       variant=norm)
-    return {
-        "run_id": run["run_id"],
-        "label": "variant, not a discovery",
-        "toggles": norm,
-        "described": variants_mod.describe(norm),
-        "is_default": variants_mod.is_default(norm),
-        "base": base,
-        "variant": result["summary"],
-        "delta": {
-            "net_pl": (result["summary"]["total_net_pl"] or 0) - (base.get("total_net_pl") or 0),
-            "trades": result["summary"]["trades"] - (base.get("trades") or 0),
-            "win_rate_pct": (result["summary"]["win_rate_pct"] or 0) - (base.get("win_rate_pct") or 0),
-            "max_drawdown": (result["summary"]["max_drawdown"] or 0) - (base.get("max_drawdown") or 0),
-        },
-        "look_ahead": result["variant"]["look_ahead"],
-        "skipped_by_variant": result["variant"]["skipped_by_variant"],
-        "note": (
-            "This is a variant run on the same candles with the same costs, not a discovery. "
-            "The default strategy was not changed."
+        "mode": mode,
+        "analysis": analyze_sessions(
+            sessions,
+            starting_balance=settings["starting_balance"],
+            source_label=label,
+            is_synthetic=is_synth,
         ),
     }
 
 
-# --------------------------------------------------------------------------- #
-# feature 4: cost sweep and breakeven
-# --------------------------------------------------------------------------- #
-@app.post("/api/costs")
-async def api_costs(request: Request) -> dict[str, Any]:
-    payload = await request.json()
-    run, candles, meta = _run_and_candles(payload.get("run_id"))
-    settings = dict(run.get("settings") or storage.get_settings())
-    if payload.get("spread_pips") is not None:
-        try:
-            settings["spread_pips"] = float(payload["spread_pips"])
-        except (TypeError, ValueError):
-            raise HTTPException(400, "spread_pips must be a number")
-    if payload.get("slippage_pips") is not None:
-        try:
-            settings["slippage_pips"] = float(payload["slippage_pips"])
-        except (TypeError, ValueError):
-            raise HTTPException(400, "slippage_pips must be a number")
-    if not (0 <= settings["spread_pips"] <= 50) or not (0 <= settings["slippage_pips"] <= 50):
-        raise HTTPException(400, "spread and slippage must be between 0 and 50 pips")
-    sweep = costs_mod.sweep(candles, meta, settings,
-                            slippage_pips=settings["slippage_pips"],
-                            max_spread=float(payload.get("max_spread", 5.0)))
-    sweep["applied"] = {"spread_pips": settings["spread_pips"],
-                        "slippage_pips": settings["slippage_pips"]}
-    return sweep
+# ── Lab: Audit / Variants / Seasonality / Rewind ─────────────────────────────
 
 
-# --------------------------------------------------------------------------- #
-# feature 7: real history download + quality score
-# --------------------------------------------------------------------------- #
-_download_jobs: dict[str, dict[str, Any]] = {}
-_download_lock = threading.Lock()
+@app.get("/api/lab/audit/dates")
+def get_audit_dates() -> dict:
+    ds = runtime.ensure_sample_dataset()
+    if ds is None:
+        return {"dates": [], "dataset_label": None}
+    return {
+        "dataset_label": ds.label,
+        "is_synthetic": ds.is_synthetic,
+        "dates": list_auditable_dates(ds),
+    }
 
 
-def _download_worker(job_id: str, params: dict[str, Any]) -> None:
-    def progress(p: dict[str, Any]) -> None:
-        with _download_lock:
-            job = _download_jobs[job_id]
-            job.update({"message": p.get("message", ""), "bars": p.get("bars", 0),
-                        "windows": p.get("windows", 0)})
-
-    try:
-        result = history_mod.download(
-            ENV.td_api_key, symbol=params.get("symbol", ENV.td_symbol),
-            interval=params.get("interval", "5min"), start=params["start"], end=params["end"],
-            window_days=int(params.get("window_days", 14)), sleep_seconds=float(params.get("sleep", 8.0)),
-            progress=progress)
-        name = params.get("name") or history_mod.default_filename(
-            result["symbol"], result["interval"], result["start"], result["end"])
-        path = history_mod.write_csv(history_mod.HISTORY_DIR / name, result)
-        with _download_lock:
-            _download_jobs[job_id].update({
-                "state": "done", "bars": result["bars"], "file": path.name,
-                "message": f"saved {result['bars']} bars to data/history/{path.name}",
-            })
-    except Exception as exc:  # provider or validation error - shown to the user as-is
-        with _download_lock:
-            _download_jobs[job_id].update({"state": "error", "error": str(exc), "message": str(exc)})
-
-
-@app.post("/api/history/download")
-async def api_history_download(request: Request) -> dict[str, Any]:
-    payload = await request.json()
-    start, end = payload.get("start"), payload.get("end")
-    if not start or not end:
-        raise HTTPException(400, "start and end dates are required (YYYY-MM-DD)")
-    try:
-        datetime.strptime(start, "%Y-%m-%d")
-        datetime.strptime(end, "%Y-%m-%d")
-    except ValueError:
-        raise HTTPException(400, "dates must be YYYY-MM-DD")
-    if not ENV.td_api_key:
+@app.get("/api/lab/audit")
+def get_audit(date: str = Query(...), reveal: bool = Query(False)) -> dict:
+    ds = runtime.ensure_sample_dataset()
+    if ds is None:
         raise HTTPException(
-            400,
-            "No Twelve Data API key is configured (TWELVEDATA_API_KEY in .env). "
-            "Add a key and restart the app; nothing is downloaded or invented without one.",
+            status_code=400,
+            detail="No dataset loaded. Run the bundled sample backtest or upload a CSV first.",
         )
-    job_id = str(uuid.uuid4())
-    with _download_lock:
-        _download_jobs[job_id] = {"state": "running", "message": "starting", "bars": 0,
-                                  "windows": 0, "start": start, "end": end}
-    threading.Thread(target=_download_worker, args=(job_id, {
-        "start": start, "end": end, "interval": payload.get("interval", "5min"),
-        "name": payload.get("name"),
-    }), daemon=True).start()
-    return {"job_id": job_id, "state": "running"}
-
-
-@app.get("/api/history/download/{job_id}")
-def api_history_download_status(job_id: str) -> dict[str, Any]:
-    with _download_lock:
-        job = _download_jobs.get(job_id)
-    if not job:
-        raise HTTPException(404, "Unknown download job.")
-    return job
-
-
-@app.get("/api/history/files")
-def api_history_files() -> dict[str, Any]:
-    return {"files": history_mod.list_history_files()}
-
-
-def _history_file_path(name: str) -> Path:
-    if not name or "/" in name or "\\" in name or name.startswith("."):
-        raise HTTPException(400, "invalid file name")
-    path = history_mod.HISTORY_DIR / name
-    if not path.exists():
-        raise HTTPException(404, f"data/history/{name} does not exist.")
-    return path
-
-
-@app.get("/api/history/quality")
-def api_history_quality(file: str = Query(...), tz: str = Query("UTC")) -> dict[str, Any]:
-    path = _history_file_path(file)
     try:
-        candles, meta = load_candles(str(path), tz)
+        return build_blindfold_audit(
+            dataset=ds,
+            tokyo_date_str=date,
+            settings=runtime.storage.get_settings(),
+            reveal=reveal,
+            holidays_path=runtime.cfg.holidays_path,
+        )
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    report = quality_mod.score_days(candles, float(meta.get("interval_seconds") or 300))
-    report["file"] = file
-    report["dataset"] = meta
-    return report
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.get("/api/quality/backtest")
-def api_quality_backtest(run_id: str | None = None) -> dict[str, Any]:
-    run, candles, meta = _run_and_candles(run_id)
-    report = quality_mod.score_days(candles, float(meta.get("interval_seconds") or 300))
-    report["run_id"] = run["run_id"]
-    report["label"] = run.get("label")
-    report["used"] = run.get("data_quality")
-    return report
+@app.get("/api/lab/variants/options")
+def get_variant_options() -> dict:
+    return {"options": AVAILABLE_VARIANTS}
 
 
-# --------------------------------------------------------------------------- #
-# feature 8: seasonality heatmap
-# --------------------------------------------------------------------------- #
-@app.get("/api/seasonality")
-def api_seasonality(run_id: str | None = None) -> dict[str, Any]:
-    run, candles, meta = _run_and_candles(run_id)
+@app.post("/api/lab/variants")
+def post_variants(req: VariantRequest) -> dict:
+    ds = runtime.ensure_sample_dataset()
+    if ds is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No dataset loaded. Run the bundled sample backtest or upload a CSV first.",
+        )
+    return run_variant_comparison(
+        dataset=ds,
+        settings=runtime.storage.get_settings(),
+        options=req.model_dump(),
+        holidays_path=runtime.cfg.holidays_path,
+    )
+
+
+@app.get("/api/lab/seasonality")
+def get_seasonality() -> dict:
+    ds = runtime.ensure_sample_dataset()
+    if ds is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No dataset loaded. Run the bundled sample backtest or upload a CSV first.",
+        )
+    return compute_seasonality(ds)
+
+
+@app.get("/api/lab/rewind/dates")
+def get_rewind_dates() -> dict:
+    return {"dates": runtime.storage.list_tick_dates()}
+
+
+@app.get("/api/lab/rewind/{tokyo_date}")
+def get_rewind_replay(tokyo_date: str) -> dict:
+    ticks = runtime.storage.get_ticks(tokyo_date)
+    if not ticks:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No recorded ticks stored for {tokyo_date}. Ticks are captured during 09:20–10:40 JST in live or replay mode.",
+        )
+    # Match balance_before from stored session if one exists
+    stored_sess = runtime.storage.get_session("live", tokyo_date) or runtime.storage.get_session(
+        "replay", tokyo_date
+    )
+    bal_before = float(stored_sess["balance_before"]) if stored_sess else None
+    mode = stored_sess["mode"] if stored_sess else "replay"
     try:
-        data = seasonality_mod.build_seasonality(candles, float(meta.get("interval_seconds") or 300))
+        return replay_tick_tape(
+            ticks=ticks,
+            settings=runtime.storage.get_settings(),
+            balance_before=bal_before,
+            stale_threshold_s=runtime.cfg.stale_threshold_s,
+            entry_grace_s=runtime.cfg.entry_grace_s,
+            holidays_path=runtime.cfg.holidays_path,
+            mode=mode,
+        )
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    data["run_id"] = run["run_id"]
-    data["label_text"] = run.get("label")
-    return data
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-# --------------------------------------------------------------------------- #
-# feature 9: tick-tape rewind
-# --------------------------------------------------------------------------- #
-@app.get("/api/rewind/days")
-def api_rewind_days() -> dict[str, Any]:
-    days = storage.tick_days()
-    for d in days:
-        session = storage.get_session(d["mode"], d["tokyo_date"])
-        d["has_session"] = session is not None
-        d["state"] = (session or {}).get("state")
-    return {"days": days}
+# ── Real history download (Twelve Data) ──────────────────────────────────────
 
 
-@app.get("/api/rewind/{mode}/{tokyo_date}")
-def api_rewind(mode: str, tokyo_date: str) -> dict[str, Any]:
-    if mode not in ("live", "replay"):
-        raise HTTPException(400, "mode must be live or replay")
-    ticks = storage.ticks_for_day(mode, tokyo_date)
-    session = storage.get_session(mode, tokyo_date)
-    if not ticks and not session:
-        raise HTTPException(404, "No recorded tape or session for that day.")
-    return rewind_mod.build_rewind(mode, tokyo_date, ticks, session)
-
-
-# --------------------------------------------------------------------------- #
-# feature 10: one-page report card (HTML, print-ready)
-# --------------------------------------------------------------------------- #
-@app.get("/report-card/session/{mode}/{tokyo_date}", response_class=HTMLResponse)
-def report_card_session(mode: str, tokyo_date: str) -> HTMLResponse:
-    if mode not in ("live", "replay"):
-        raise HTTPException(400, "mode must be live or replay")
-    session = storage.get_session(mode, tokyo_date)
-    if not session:
-        raise HTTPException(404, "No such session.")
-    return HTMLResponse(reportcard_mod.build_session_card(session))
-
-
-@app.get("/report-card/analysis", response_class=HTMLResponse)
-def report_card_analysis() -> HTMLResponse:
-    live = storage.list_sessions(mode="live", limit=5000)
-    replay = storage.list_sessions(mode="replay", limit=5000)
-    bt = storage.latest_backtest()
-    today = cal.tokyo_now(MARKET.clock()).date().isoformat()
-    analysis = analysis_mod.build_analysis(live, replay, bt, today=today)
-    completed = [s for s in live if s.get("state") == "SESSION_COMPLETED"]
-    return HTMLResponse(reportcard_mod.build_analysis_card(analysis, completed, bt))
-
-
-# --------------------------------------------------------------------------- #
-# websocket
-# --------------------------------------------------------------------------- #
-@app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket) -> None:
-    await ws.accept()
+@app.post("/api/history/fetch")
+def post_history_fetch(req: HistoryFetchRequest) -> dict:
+    if not runtime.cfg.twelvedata_api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Market data unavailable — add TWELVEDATA_API_KEY to .env and restart to download real history.",
+        )
     try:
-        while True:
-            await ws.send_text(json.dumps(_snapshot(), default=str))
-            await asyncio.sleep(1.0)
-    except WebSocketDisconnect:
-        return
-    except Exception:
-        return
+        res = fetch_twelvedata_history(
+            api_key=runtime.cfg.twelvedata_api_key,
+            days=req.days,
+            output_path=HISTORY_DIR / "usdjpy_5m_twelvedata.csv",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if req.load_into_backtest:
+        ds = load_csv_file(Path(res["file_path"]), input_tz_name="UTC")
+        runtime.active_dataset = ds
+        bt = run_backtest(ds, runtime.storage.get_settings(), holidays_path=runtime.cfg.holidays_path)
+        res["backtest_run_id"] = _persist_backtest(bt)["run_id"]
+    return res
 
 
-# --------------------------------------------------------------------------- #
-# static
-# --------------------------------------------------------------------------- #
-@app.get("/sample/{name}")
-def sample_file(name: str) -> FileResponse:
-    path = SAMPLE_DIR / name
-    if not path.exists() or path.parent != SAMPLE_DIR:
-        raise HTTPException(404, "Not found.")
-    return FileResponse(path, media_type="text/csv", filename=name)
+# ── Backup / Restore full SQLite DB as JSON ──────────────────────────────────
 
 
-app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+@app.get("/api/backup")
+def get_backup() -> JSONResponse:
+    data = runtime.storage.export_backup()
+    return JSONResponse(
+        content=data,
+        headers={
+            "Content-Disposition": 'attachment; filename="tokyo_fixing_backup.json"'
+        },
+    )
+
+
+@app.post("/api/restore")
+async def post_restore(file: UploadFile = File(...)) -> dict:
+    raw = await file.read()
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Backup file is not valid JSON. Export a fresh backup from Settings and try again.",
+        ) from exc
+    try:
+        result = runtime.storage.restore_backup(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"restored": result}

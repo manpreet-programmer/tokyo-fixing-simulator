@@ -1,16 +1,19 @@
-# secrets
+# Secrets
 .env
-# python
+
+# Python
 .venv/
 __pycache__/
-*.pyc
-# local data
+*.py[cod]
+
+# Local runtime database & downloaded data
 data/tokyo_fixing.sqlite3
 data/tokyo_fixing.sqlite3-wal
 data/tokyo_fixing.sqlite3-shm
 data/history/*.csv
 data/backtests/
 data/uploads/
-# os / editor
+
+# OS / editors
 .DS_Store
 *.swp

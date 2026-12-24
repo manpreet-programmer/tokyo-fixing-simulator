@@ -1,605 +1,810 @@
-"""The live / replay strategy engine.
+"""Live / replay state machine for Tokyo Fixing Sim.
 
-Runs the exact Revelio "Tokyo Fixing" rules:
-
-  Trade 1  BUY  USD/JPY at 09:30 Tokyo, exit 09:55 Tokyo, 0.5% stop loss.
-  Trade 2  SHORT USD/JPY at 09:55 Tokyo, exit 10:30 Tokyo, 0.5% stop loss.
-
-Rules that are enforced deliberately:
-
-* A price is only ever used if it was actually received. If no usable quote
-  exists at a decision point the trade is recorded as missed / no_data with a
-  data-quality warning - nothing is back-filled.
-* If the app starts after a scheduled entry, that trade is marked MISSED
-  (a late entry is only allowed inside a short grace window, and is flagged).
-* All times are Asia/Tokyo; timestamps are stored as aware UTC.
-
-Everything is virtual. No brokerage connection exists anywhere in this project.
+States:
+    NOT_SETTLEMENT · WAITING_ENTRY · T1_ACTIVE · T1_CLOSED · T2_ACTIVE ·
+    SESSION_COMPLETED · SESSION_SKIPPED · MARKET_DATA_UNAVAILABLE
 """
+
 from __future__ import annotations
 
-import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
-from . import accounting
-from . import calendar_utils as cal
-from .config import DATA_DIR, PIP_SIZE_USDJPY, EnvConfig
-from .market import MarketService
-from .report import build_session_report
-from . import storage
-
-UTC = timezone.utc
+from app.accounting import (
+    calculate_trade_pl,
+    calculate_unrealised_pl,
+    compute_notional_usd,
+    compute_stop_price,
+    entry_fill_price,
+)
+from app.calendar_utils import (
+    get_settlement_info,
+    is_in_record_window,
+    jst_dt,
+    load_holidays,
+    next_settlement_date,
+    session_schedule,
+)
+from app.config import (
+    HOLIDAYS_PATH,
+    IST,
+    JST,
+    T1_ENTRY_HM,
+    T1_EXIT_HM,
+    T2_ENTRY_HM,
+    T2_EXIT_HM,
+    UTC,
+)
+from app.market import Quote
+from app.report import build_session_report
+from app.storage import Storage
 
 STATE_NOT_SETTLEMENT = "NOT_SETTLEMENT"
-STATE_WAITING = "WAITING_ENTRY"
+STATE_WAITING_ENTRY = "WAITING_ENTRY"
 STATE_T1_ACTIVE = "T1_ACTIVE"
-STATE_T1_DONE = "T1_DONE"
+STATE_T1_CLOSED = "T1_CLOSED"
 STATE_T2_ACTIVE = "T2_ACTIVE"
-STATE_COMPLETED = "SESSION_COMPLETED"
-STATE_SKIPPED = "SESSION_SKIPPED"
-STATE_UNAVAILABLE = "MARKET_DATA_UNAVAILABLE"
-
-STATE_LABELS = {
-    STATE_NOT_SETTLEMENT: "Not a settlement date",
-    STATE_WAITING: "Waiting for 9:30 AM",
-    STATE_T1_ACTIVE: "First trade active",
-    STATE_T1_DONE: "First trade completed",
-    STATE_T2_ACTIVE: "Second trade active",
-    STATE_COMPLETED: "Session completed",
-    STATE_SKIPPED: "Session skipped",
-    STATE_UNAVAILABLE: "Market data unavailable",
-}
+STATE_SESSION_COMPLETED = "SESSION_COMPLETED"
+STATE_SESSION_SKIPPED = "SESSION_SKIPPED"
+STATE_MARKET_DATA_UNAVAILABLE = "MARKET_DATA_UNAVAILABLE"
 
 
-def _new_trade(label: str, direction: str, schedule: dict[str, datetime]) -> dict[str, Any]:
+def _new_trade(trade_id: int, label: str, side: str, sched: dict[str, str]) -> dict:
+    prefix = "t1" if trade_id == 1 else "t2"
     return {
+        "id": trade_id,
         "label": label,
-        "direction": direction,
-        "status": "pending",
-        "scheduled_entry": schedule["t1_entry" if label == "T1" else "t2_entry"].isoformat(),
-        "scheduled_exit": schedule["t1_exit" if label == "T1" else "t2_exit"].isoformat(),
-        "actual_entry": None,
-        "actual_exit": None,
+        "side": side,
+        "status": "PENDING",
+        "scheduled_entry_utc": sched[f"{prefix}_entry_utc"],
+        "scheduled_exit_utc": sched[f"{prefix}_exit_utc"],
+        "scheduled_entry_jst": sched[f"{prefix}_entry_jst"],
+        "scheduled_exit_jst": sched[f"{prefix}_exit_jst"],
+        "scheduled_entry_ist": sched[f"{prefix}_entry_ist"],
+        "scheduled_exit_ist": sched[f"{prefix}_exit_ist"],
+        "entry_ts": None,
+        "entry_quote_ts": None,
+        "exit_ts": None,
+        "exit_quote_ts": None,
         "entry_mid": None,
-        "entry_fill": None,
         "exit_mid": None,
+        "entry_fill": None,
         "exit_fill": None,
         "stop_price": None,
-        "notional_usd": None,
-        "units_usd": None,
-        "gross_pl": None,
-        "spread_cost": None,
-        "slippage_cost": None,
-        "commission": None,
-        "net_pl": None,
+        "notional_usd": 0.0,
+        "units": 0.0,
+        "gross_pl": 0.0,
+        "spread_cost": 0.0,
+        "slippage_cost": 0.0,
+        "commission": 0.0,
+        "total_costs": 0.0,
+        "net_pl": 0.0,
+        "return_pct": 0.0,
+        "pips_mid": 0.0,
         "exit_reason": None,
-        "late_entry_seconds": 0,
-        "data_gap_seconds": 0,
-        "ticks_seen": 0,
-        "notes": [],
+        "stop_fill_note": None,
+        "late_note": None,
+        "reason": None,
+        "unrealised": None,
     }
 
 
-class Engine:
-    def __init__(self, market: MarketService, cfg: EnvConfig, mode: str = "live") -> None:
-        self.market = market
-        self.cfg = cfg
+def _build_blank_session(
+    mode: str,
+    tokyo_date_str: str,
+    d: date,
+    balance_before: float,
+    is_synthetic: bool,
+    rolled_from_weekend: bool,
+    nominal_dates: tuple[str, ...],
+) -> dict:
+    sched = session_schedule(d)
+    return {
+        "mode": mode,
+        "tokyo_date": tokyo_date_str,
+        "state": STATE_WAITING_ENTRY,
+        "balance_before": balance_before,
+        "balance_after": balance_before,
+        "gross_pl": 0.0,
+        "costs": 0.0,
+        "net_pl": 0.0,
+        "schedule": sched,
+        "nominal_dates": list(nominal_dates),
+        "rolled_from_weekend": rolled_from_weekend,
+        "is_synthetic": is_synthetic,
+        "skip_reason": None,
+        "interrupted": False,
+        "warnings": [],
+        "trades": [
+            _new_trade(1, "Trade 1", "LONG", sched),
+            _new_trade(2, "Trade 2", "SHORT", sched),
+        ],
+        "report": None,
+        "notes": "",
+    }
+
+
+class TradingEngine:
+    """Deterministic step-driven state machine persisted to SQLite on every transition."""
+
+    def __init__(
+        self,
+        storage: Storage,
+        mode: str = "live",
+        stale_threshold_s: int = 180,
+        entry_grace_s: int = 120,
+        holidays_path: Path | None = None,
+        record_ticks: bool = True,
+    ) -> None:
+        self.storage = storage
         self.mode = mode
-        self.session: dict[str, Any] | None = None
-        self.state: str = STATE_NOT_SETTLEMENT
-        self.state_detail: str = ""
-        self._last_seen_ts: datetime | None = None
-        self._last_tape_ts: datetime | None = None
-        self._last_gap_warned = False
-        self._last_step_now: datetime | None = None
-        self._load_today()
+        self.stale_threshold_s = stale_threshold_s
+        self.entry_grace_s = entry_grace_s
+        self.holidays_path = holidays_path or HOLIDAYS_PATH
+        self.record_ticks = record_ticks
 
-    # ------------------------------------------------------------------ #
-    # account
-    # ------------------------------------------------------------------ #
-    def account(self) -> dict[str, Any]:
-        settings = storage.get_settings()
-        starting = float(settings["starting_balance"])
-        sessions = storage.list_sessions(mode=self.mode, limit=5000)
-        completed = [s for s in sessions if s.get("state") == STATE_COMPLETED]
-        total_net = sum(float(s.get("net_pl") or 0.0) for s in completed)
-        total_gross = sum(float(s.get("gross_pl") or 0.0) for s in completed)
-        total_costs = sum(float(s.get("costs") or 0.0) for s in completed)
-        balance = starting + total_net
-        wins = [s for s in completed if float(s.get("net_pl") or 0) > 0]
-        losses = [s for s in completed if float(s.get("net_pl") or 0) < 0]
-        flat = [s for s in completed if abs(float(s.get("net_pl") or 0)) < 1e-9]
-        today = cal.tokyo_now(self.market.clock()).date().isoformat()
-        today_pl = 0.0
-        for s in sessions:
-            if s.get("tokyo_date") == today and s.get("state") == STATE_COMPLETED:
-                today_pl += float(s.get("net_pl") or 0.0)
-        return {
-            "mode": self.mode,
-            "starting_balance": starting,
-            "current_balance": balance,
-            "today_pl": today_pl,
-            "total_pl": total_net,
-            "total_gross_pl": total_gross,
-            "total_costs": total_costs,
-            "return_pct": (total_net / starting * 100.0) if starting else 0.0,
-            "sessions": len(completed),
-            "winning_sessions": len(wins),
-            "losing_sessions": len(losses),
-            "flat_sessions": len(flat),
-            "settings": settings,
+        self.current_state: str = STATE_NOT_SETTLEMENT
+        self.current_session: dict | None = None
+        self.last_events: list[dict[str, Any]] = []
+        self._emitted_stale_for_date: str | None = None
+        self._emitted_started_for_date: str | None = None
+
+    def _emit(self, event_type: str, message: str, now_utc: datetime) -> None:
+        evt = {
+            "type": event_type,
+            "message": message,
+            "ts_utc": now_utc.isoformat(),
         }
+        self.last_events.append(evt)
+        if len(self.last_events) > 50:
+            self.last_events = self.last_events[-50:]
 
-    # ------------------------------------------------------------------ #
-    # persistence helpers
-    # ------------------------------------------------------------------ #
-    def _load_today(self) -> None:
-        today = cal.tokyo_now(self.market.clock()).date().isoformat()
-        existing = storage.get_session(self.mode, today)
-        if existing and existing.get("state") not in (STATE_COMPLETED, STATE_SKIPPED):
-            existing["resumed"] = True
-            existing.setdefault("warnings", []).append(
-                "Resumed after restart: the app was not running for part of this session."
+    def pop_events(self) -> list[dict[str, Any]]:
+        evts = list(self.last_events)
+        self.last_events.clear()
+        return evts
+
+    def _close_interrupted_prior_sessions(
+        self, today_str: str, now_utc: datetime
+    ) -> None:
+        """Close any unfinished session from an earlier Tokyo date as interrupted."""
+        for sess in self.storage.list_sessions(mode=self.mode):
+            if sess["tokyo_date"] >= today_str:
+                continue
+            if sess["state"] in (STATE_SESSION_COMPLETED, STATE_SESSION_SKIPPED):
+                continue
+            sess["interrupted"] = True
+            sess["warnings"].append(
+                "Session interrupted: Tokyo date rolled over while the app was off. "
+                "Open trades were not valued at fabricated prices."
             )
-            self.session = existing
-            self.state = existing.get("state", STATE_WAITING)
-            self.state_detail = "Resumed after restart."
-
-    def _save(self) -> None:
-        if self.session:
-            self.session["updated_at"] = datetime.now(UTC).isoformat()
-            storage.save_session(self.session)
-            self._last_save = datetime.now(UTC)
-
-    def _maybe_save(self) -> None:
-        """Throttled save: the step loop runs twice a second, the DB does not need to."""
-        last = getattr(self, "_last_save", None)
-        if last is None or (datetime.now(UTC) - last).total_seconds() >= 2.0:
-            self._save()
-
-    # ------------------------------------------------------------------ #
-    # main step
-    # ------------------------------------------------------------------ #
-    def step(self, now: datetime | None = None) -> None:
-        now = now or self.market.clock()
-        self._last_step_now = now
-        tokyo = now.astimezone(cal.TOKYO)
-        today = tokyo.date()
-
-        # A session left open when the Tokyo date rolled over can never be
-        # completed truthfully - close it as interrupted, without inventing prices.
-        if self.session and self.session["tokyo_date"] != today.isoformat():
-            self._finalize(now, interrupted=True,
-                           reason="Tokyo date changed before the session finished.")
-            self.session = None
-
-        if not cal.is_settlement_date(today):
-            self.state = STATE_NOT_SETTLEMENT
-            self.state_detail = (
-                f"{today.isoformat()} is not a settlement date. "
-                f"Next settlement date: {cal.next_settlement_date(today, include_today=False).isoformat()}."
-            )
-            return
-
-        # Record the tick tape (feature 9) for the 09:20-10:40 Tokyo window.
-        # One small insert per new tick; it does not block the state machine.
-        self._record_tape(today)
-
-        schedule = cal.session_schedule(today)
-        holiday = self._holiday_reason(today)
-        if holiday and not self.session:
-            self.state = STATE_SKIPPED
-            self.state_detail = holiday
-            return
-
-        settings = storage.get_settings()
-
-        # --- before the first entry -------------------------------------- #
-        if self.session is None and now < schedule["t1_entry"]:
-            self.state = STATE_WAITING
-            self.state_detail = "Waiting for the 09:30 Tokyo entry."
-            return
-
-        # --- open the session ------------------------------------------- #
-        if self.session is None:
-            self._open_session(now, today, schedule, settings)
-
-        if self.session is None:
-            return
-
-        s = self.session
-        t1, t2 = s["trades"][0], s["trades"][1]
-        if s.get("state") in (STATE_COMPLETED, STATE_SKIPPED):
-            self.state = s["state"]
-            return
-
-        # --- process any new price -------------------------------------- #
-        self._consume_tick(now, settings, schedule)
-
-        # --- trade 1 entry ---------------------------------------------- #
-        if t1["status"] == "pending" and now >= schedule["t1_entry"]:
-            if now >= schedule["t1_exit"]:
-                self._miss(t1, "The 09:30-09:55 window had already closed when the app was running.",
-                           "window_closed")
-            elif now > schedule["t1_entry"] + timedelta(seconds=self.cfg.entry_grace_seconds):
-                self._miss(t1, "The app started after the 09:30 entry; no truthful entry price was available.",
-                           "late_start")
+            any_closed = False
+            for t in sess.get("trades", []):
+                if t.get("status") == "CLOSED":
+                    any_closed = True
+                elif t.get("status") == "OPEN":
+                    t["status"] = "INTERRUPTED"
+                    t["reason"] = (
+                        "Tokyo date rolled over before a fresh exit quote arrived. "
+                        "No exit price was invented; P/L is excluded from balance."
+                    )
+                    t["unrealised"] = None
+                elif t.get("status") == "PENDING":
+                    t["status"] = "MISSED"
+                    t["reason"] = "App was offline during the scheduled window."
+            self._recompute_session_totals(sess)
+            if any_closed:
+                sess["state"] = STATE_SESSION_COMPLETED
             else:
-                self._enter(t1, "BUY", now, settings)
-
-        # --- trade 1 exit + trade 2 entry -------------------------------- #
-        if now >= schedule["t1_exit"]:
-            if t1["status"] in ("open", "pending"):
-                self._exit(t1, now, settings, scheduled_exit=True)
-            if t2["status"] == "pending" and now < schedule["t2_exit"]:
-                if now > schedule["t2_entry"] + timedelta(seconds=self.cfg.entry_grace_seconds):
-                    self._miss(t2, "The 09:55 entry was missed (app not running at that time).",
-                               "late_start")
-                else:
-                    self._enter(t2, "SHORT", now, settings)
-            elif t2["status"] == "pending" and now >= schedule["t2_exit"]:
-                self._miss(t2, "The 09:55-10:30 window had already closed.", "window_closed")
-
-        # --- trade 2 exit ------------------------------------------------ #
-        if now >= schedule["t2_exit"] and t2["status"] in ("open", "pending"):
-            self._exit(t2, now, settings, scheduled_exit=True)
-
-        # --- state label + finalise -------------------------------------- #
-        if t2["status"] in ("closed", "stopped", "missed", "no_data"):
-            if t1["status"] in ("closed", "stopped", "missed", "no_data"):
-                self._finalize(now)
-                return
-        if t1["status"] == "open":
-            self.state = STATE_T1_ACTIVE
-            self.state_detail = "Virtual BUY is open since 09:30 Tokyo; it closes at 09:55."
-        elif t2["status"] == "open":
-            self.state = STATE_T2_ACTIVE
-            self.state_detail = "Virtual SHORT is open since 09:55 Tokyo; it closes at 10:30."
-        elif t1["status"] in ("closed", "stopped") and t2["status"] == "pending":
-            self.state = STATE_T1_DONE
-            self.state_detail = "Trade 1 is closed; waiting for the 09:55 short entry."
-        elif s.get("state") in (STATE_COMPLETED, STATE_SKIPPED):
-            self.state = s["state"]
-
-        # keep the persisted session row in step with the live state label
-        s["state"] = self.state
-        self._maybe_save()
-
-    # ------------------------------------------------------------------ #
-    def _record_tape(self, today) -> None:
-        """Append the tick the engine just received to the tick tape.
-
-        Only inside 09:20-10:40 Asia/Tokyo on a settlement date, and only once
-        per tick timestamp. The tape is what the Rewind tab plays back.
-        """
-        tick = self.market.tick()
-        if tick is None:
-            return
-        tokyo_tick = tick.ts.astimezone(cal.TOKYO)
-        minutes = tokyo_tick.hour * 60 + tokyo_tick.minute
-        if not (9 * 60 + 20 <= minutes <= 10 * 60 + 40):
-            return
-        if self._last_tape_ts is not None and tick.ts == self._last_tape_ts:
-            return
-        self._last_tape_ts = tick.ts
-        try:
-            storage.record_tick(self.mode, tokyo_tick.date().isoformat(),
-                                tick.ts.isoformat(), tick.price, tick.source)
-        except Exception as exc:  # recording must never stop the strategy
-            print(f"[tape] could not record tick: {exc!r}")
-
-    # ------------------------------------------------------------------ #
-    def _holiday_reason(self, d) -> str | None:
-        holiday_file = DATA_DIR / "holidays.txt"
-        if not holiday_file.exists():
-            return None
-        for line in holiday_file.read_text(encoding="utf-8").splitlines():
-            entry = line.split("#", 1)[0].strip()
-            if entry == d.isoformat():
-                note = line.split("#", 1)[1].strip() if "#" in line else ""
-                return f"{d.isoformat()} is listed as a market holiday" + (f" ({note})" if note else "") + "; session skipped."
-        return None
-
-    # ------------------------------------------------------------------ #
-    def _open_session(self, now: datetime, today, schedule: dict[str, datetime],
-                      settings: dict[str, Any]) -> None:
-        account = self.account()
-        session = {
-            "id": str(uuid.uuid4()),
-            "mode": self.mode,
-            "tokyo_date": today.isoformat(),
-            "settlement": True,
-            "state": STATE_WAITING,
-            "balance_before": account["current_balance"],
-            "balance_after": None,
-            "gross_pl": None,
-            "costs": None,
-            "net_pl": None,
-            "created_at": datetime.now(UTC).isoformat(),
-            "updated_at": datetime.now(UTC).isoformat(),
-            "schedule": {k: v.isoformat() for k, v in schedule.items()},
-            "trades": [_new_trade("T1", "BUY", schedule), _new_trade("T2", "SHORT", schedule)],
-            "warnings": [],
-            "report": None,
-            "interrupted": False,
-        }
-        if self.mode == "replay":
-            session["warnings"].append(
-                "Replay session: prices came from replayed historical candles, not from the live market. "
-                "The stop level is only checked at each candle close."
+                sess["state"] = STATE_SESSION_SKIPPED
+                sess["skip_reason"] = "Interrupted before any trade completed."
+            sess["report"] = build_session_report(sess)
+            sess["updated_at"] = now_utc.isoformat()
+            self.storage.upsert_session(sess)
+            self._emit(
+                "session_interrupted",
+                f"Session {sess['tokyo_date']} closed as interrupted after date rollover.",
+                now_utc,
             )
-        # If both windows are already gone, record an explicit skip.
-        if now > schedule["t2_exit"]:
-            session["warnings"].append("The app was not running during either trade window.")
-            session["state"] = STATE_SKIPPED
-            session["trades"][0]["status"] = "missed"
-            session["trades"][1]["status"] = "missed"
-            session["trades"][0]["notes"].append("Both windows had closed before the app started.")
-            session["trades"][1]["notes"].append("Both windows had closed before the app started.")
-            session["balance_after"] = session["balance_before"]
-            session["gross_pl"] = 0.0
-            session["costs"] = 0.0
-            session["net_pl"] = 0.0
-        self.session = session
-        self.state = session["state"]
-        self._save()
 
-    # ------------------------------------------------------------------ #
-    def _enter(self, trade: dict[str, Any], direction: str, now: datetime,
-               settings: dict[str, Any]) -> None:
-        price, ts, reason = self.market.price_for_trade()
-        if price is None:
-            self._miss(trade, f"No usable market price at the scheduled entry: {reason}", "no_price")
-            return
-        scheduled = datetime.fromisoformat(trade["scheduled_entry"])
-        late = (ts - scheduled).total_seconds() if ts else 0.0
-        if self.mode == "live" and late > self.cfg.entry_grace_seconds:
-            self._miss(trade, f"The first quote after the scheduled entry was {int(late)}s late.", "late_quote")
-            return
+    def _recompute_session_totals(self, sess: dict) -> None:
+        closed = [t for t in sess["trades"] if t.get("status") == "CLOSED"]
+        gross = sum(float(t.get("gross_pl", 0.0)) for t in closed)
+        costs = sum(float(t.get("total_costs", 0.0)) for t in closed)
+        net = gross - costs
+        sess["gross_pl"] = gross
+        sess["costs"] = costs
+        sess["net_pl"] = net
+        sess["balance_after"] = float(sess["balance_before"]) + net
 
-        spread_px = float(settings["spread_pips"]) * PIP_SIZE_USDJPY
-        slip_px = float(settings["slippage_pips"]) * PIP_SIZE_USDJPY
-        entry_fill = accounting.entry_fill_price(direction, price, spread_px, slip_px)
+    def _is_quote_fresh(self, quote: Quote | None, now_utc: datetime) -> tuple[bool, float | None]:
+        if quote is None or quote.price is None or quote.ts is None or quote.price <= 0:
+            return False, None
+        age_s = (now_utc - quote.ts).total_seconds()
+        if age_s > self.stale_threshold_s:
+            return False, age_s
+        if age_s < -30:
+            # Quote timestamp far in the future — untrustworthy
+            return False, age_s
+        return True, max(0.0, age_s)
 
-        notional_fraction = float(settings["notional_fraction"])
-        balance = float(self.session["balance_before"]) if self.session else float(settings["starting_balance"])
-        notional = min(balance * notional_fraction, balance)  # no leverage
+    def _open_trade(
+        self,
+        trade: dict,
+        quote: Quote,
+        balance_for_sizing: float,
+        settings: dict[str, float],
+        now_utc: datetime,
+        sched_entry_utc: datetime,
+    ) -> None:
+        notional = compute_notional_usd(
+            balance_for_sizing, settings["notional_fraction"]
+        )
+        ef = entry_fill_price(
+            trade["side"],
+            quote.price,  # type: ignore[arg-type]
+            settings["spread_pips"],
+            settings["slippage_pips"],
+        )
+        stop = compute_stop_price(trade["side"], ef, settings["stop_loss_pct"])
+        late_s = max(0.0, (now_utc - sched_entry_utc).total_seconds())
 
-        stop_pct = float(settings["stop_loss_pct"]) / 100.0
-        stop = accounting.stop_price(direction, entry_fill, stop_pct)
+        trade["status"] = "OPEN"
+        trade["entry_ts"] = now_utc.isoformat()
+        trade["entry_quote_ts"] = quote.ts.isoformat() if quote.ts else None
+        trade["entry_mid"] = float(quote.price)  # type: ignore[arg-type]
+        trade["entry_fill"] = ef
+        trade["stop_price"] = stop
+        trade["notional_usd"] = notional
+        trade["units"] = notional
+        trade["late_note"] = (
+            f"Entered {int(round(late_s))} s after scheduled time."
+            if late_s >= 1.0
+            else None
+        )
 
-        trade.update({
-            "direction": direction,
-            "status": "open",
-            "actual_entry": ts.isoformat() if ts else now.isoformat(),
-            "entry_mid": price,
-            "entry_fill": entry_fill,
-            "stop_price": stop,
-            "notional_usd": notional,
-            "units_usd": notional,
-            "late_entry_seconds": max(0.0, late),
-            "ticks_seen": 0,
-            "data_gap_seconds": 0,
-        })
-        if late > 5:
-            trade["notes"].append(
-                f"Entry taken {int(late)}s after the scheduled time, at the price actually observed then."
+    def _close_trade(
+        self,
+        trade: dict,
+        quote: Quote,
+        settings: dict[str, float],
+        now_utc: datetime,
+        exit_reason: str,
+        stop_fill_note: str | None = None,
+        late_note: str | None = None,
+    ) -> None:
+        pl = calculate_trade_pl(
+            side=trade["side"],
+            notional_usd=float(trade["notional_usd"]),
+            entry_mid=float(trade["entry_mid"]),
+            exit_mid=float(quote.price),  # type: ignore[arg-type]
+            spread_pips=settings["spread_pips"],
+            slippage_pips=settings["slippage_pips"],
+            commission_usd=settings["commission"],
+        )
+        trade.update(pl.to_dict())
+        trade["status"] = "CLOSED"
+        trade["exit_ts"] = now_utc.isoformat()
+        trade["exit_quote_ts"] = quote.ts.isoformat() if quote.ts else None
+        trade["exit_reason"] = exit_reason
+        trade["stop_fill_note"] = stop_fill_note
+        if late_note:
+            trade["late_note"] = (
+                f"{trade['late_note']} {late_note}".strip()
+                if trade.get("late_note")
+                else late_note
             )
-        if self.market.feed.is_replay:
-            trade["notes"].append("Entry price came from replayed historical data.")
-        self._last_seen_ts = ts
-        self._save()
+        trade["unrealised"] = None
 
-    # ------------------------------------------------------------------ #
-    def _exit(self, trade: dict[str, Any], now: datetime, settings: dict[str, Any],
-              scheduled_exit: bool, observed_price: float | None = None,
-              observed_ts: datetime | None = None, reason: str = "scheduled") -> None:
-        if observed_price is None:
-            price, ts, why = self.market.price_for_trade()
-            if price is None:
-                trade["status"] = "no_data"
-                trade["exit_reason"] = "no_price"
-                trade["notes"].append(
-                    f"No usable market price at the scheduled exit ({why}). "
-                    "The trade is left unclosed rather than valued at an invented price."
-                )
-                self.session["warnings"].append(
-                    f"{trade['label']}: exit price unavailable - trade not valued."
-                )
-                self._save()
-                return
-            observed_price, observed_ts = price, ts
-
-        exit_mid = float(observed_price)
-        entry_mid = float(trade["entry_mid"])
-        notional = float(trade["notional_usd"])
-        spread_px = float(settings["spread_pips"]) * PIP_SIZE_USDJPY
-        slip_px = float(settings["slippage_pips"]) * PIP_SIZE_USDJPY
-        commission = float(settings["commission_usd"])
-
-        pnl = accounting.trade_pnl(trade["direction"], entry_mid, exit_mid, notional,
-                                   spread_px, slip_px, commission)
-
-        trade.update({
-            "status": "stopped" if reason == "stop" else "closed",
-            "actual_exit": (observed_ts or now).isoformat(),
-            "exit_mid": exit_mid,
-            "exit_fill": pnl["exit_fill"],
-            "gross_pl": pnl["gross_pl"],
-            "spread_cost": pnl["spread_cost"],
-            "slippage_cost": pnl["slippage_cost"],
-            "commission": pnl["commission"],
-            "net_pl": pnl["net_pl"],
-            "exit_reason": reason,
-        })
-        if reason == "stop":
-            trade["notes"].append(
-                f"0.5% stop loss triggered at the first observed price beyond the stop level "
-                f"({exit_mid:.3f} vs stop {trade['stop_price']:.3f}). The fill is the observed price, "
-                "not the stop price, because the data cannot establish a better fill."
-            )
-        if trade["data_gap_seconds"] > 60 and self.mode == "live":
-            trade["notes"].append(
-                f"Price feed had a gap of {int(trade['data_gap_seconds'])}s during this trade; "
-                "the stop level could not be verified during that gap."
-            )
-            self.session["warnings"].append(
-                f"{trade['label']}: {int(trade['data_gap_seconds'])}s data gap - stop level unverified."
-            )
-        self._save()
-
-    # ------------------------------------------------------------------ #
-    def _miss(self, trade: dict[str, Any], note: str, reason: str) -> None:
-        trade["status"] = "missed"
-        trade["exit_reason"] = reason
-        trade["notes"].append(note)
-        if self.session is not None:
-            self.session["warnings"].append(f"{trade['label']}: {note}")
-        self._save()
-
-    # ------------------------------------------------------------------ #
-    def _consume_tick(self, now: datetime, settings: dict[str, Any],
-                      schedule: dict[str, datetime]) -> None:
-        tick = self.market.tick()
-        if tick is None or not self.session:
-            return
-        if self._last_seen_ts is not None and tick.ts == self._last_seen_ts:
-            return
-        gap = (tick.ts - self._last_seen_ts).total_seconds() if self._last_seen_ts else 0.0
-        self._last_seen_ts = tick.ts
-        for trade in self.session["trades"]:
-            if trade["status"] != "open":
-                continue
-            trade["ticks_seen"] = int(trade.get("ticks_seen") or 0) + 1
-            if gap > float(trade.get("data_gap_seconds") or 0):
-                trade["data_gap_seconds"] = gap
-            # stop-loss check on the observed price
-            if self.mode == "live" and tick.age_seconds(now) > self.cfg.stale_after_seconds:
-                continue
-            stop = trade["stop_price"]
-            if stop is None:
-                continue
-            if trade["direction"] == "BUY" and tick.price <= stop:
-                self._exit(trade, now, settings, scheduled_exit=False,
-                           observed_price=tick.price, observed_ts=tick.ts, reason="stop")
-            elif trade["direction"] == "SHORT" and tick.price >= stop:
-                self._exit(trade, now, settings, scheduled_exit=False,
-                           observed_price=tick.price, observed_ts=tick.ts, reason="stop")
-
-    # ------------------------------------------------------------------ #
-    def _finalize(self, now: datetime, interrupted: bool = False, reason: str = "") -> None:
-        s = self.session
-        if not s or s.get("state") in (STATE_COMPLETED, STATE_SKIPPED):
-            return
-        trades = s["trades"]
-        if all(t["status"] in ("missed", "no_data") for t in trades):
-            s["state"] = STATE_SKIPPED
-            s["balance_after"] = s["balance_before"]
-            s["gross_pl"] = 0.0
-            s["costs"] = 0.0
-            s["net_pl"] = 0.0
+    def step(self, now_utc: datetime, quote: Quote | None) -> dict:
+        """Advance the state machine once using current UTC time and latest quote."""
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=UTC)
         else:
-            gross = sum(float(t.get("gross_pl") or 0.0) for t in trades)
-            costs = sum(
-                float(t.get("spread_cost") or 0.0) + float(t.get("slippage_cost") or 0.0)
-                + float(t.get("commission") or 0.0)
-                for t in trades
+            now_utc = now_utc.astimezone(UTC)
+
+        now_jst = now_utc.astimezone(JST)
+        today_d = now_jst.date()
+        today_str = today_d.isoformat()
+        settings = self.storage.get_settings()
+        holidays = load_holidays(self.holidays_path)
+
+        # Handle rollover of any unfinished prior-day session
+        self._close_interrupted_prior_sessions(today_str, now_utc)
+
+        info = get_settlement_info(today_d, holidays=holidays)
+        quote_fresh, quote_age_s = self._is_quote_fresh(quote, now_utc)
+        quote_unavailable = quote is None or quote.price is None or quote.ts is None
+
+        # Record tick tape during 09:20–10:40 JST only
+        if (
+            self.record_ticks
+            and quote is not None
+            and quote.price is not None
+            and is_in_record_window(now_utc)
+            and quote_fresh
+        ):
+            self.storage.record_tick(
+                session_date=today_str,
+                ts_utc_iso=now_utc.isoformat(),
+                price=quote.price,
+                source=quote.source,
             )
-            net = sum(float(t.get("net_pl") or 0.0) for t in trades)
-            s["gross_pl"] = gross
-            s["costs"] = costs
-            s["net_pl"] = net
-            s["balance_after"] = float(s["balance_before"]) + net
-            s["state"] = STATE_COMPLETED
-        if interrupted:
-            s["interrupted"] = True
-            s["warnings"].append(f"Session closed early: {reason}")
-        s["report"] = build_session_report(s)
-        s["closed_at"] = now.astimezone(cal.TOKYO).isoformat()
-        self.state = s["state"]
-        self.state_detail = "Session complete."
-        self._save()
 
-    # ------------------------------------------------------------------ #
-    # view helpers
-    # ------------------------------------------------------------------ #
-    def _next_event(self, now: datetime) -> dict[str, Any] | None:
-        tokyo = now.astimezone(cal.TOKYO)
-        today = tokyo.date()
-        if cal.is_settlement_date(today):
-            schedule = cal.session_schedule(today)
-            labels = {
-                "t1_entry": "Trade 1 entry (BUY) 09:30",
-                "t1_exit": "Trade 1 exit 09:55",
-                "t2_entry": "Trade 2 entry (SHORT) 09:55",
-                "t2_exit": "Trade 2 exit 10:30",
+        # Non-settlement day
+        if info is None:
+            self.current_session = None
+            if quote_unavailable and quote is not None and quote.source == "none":
+                self.current_state = STATE_MARKET_DATA_UNAVAILABLE
+            else:
+                self.current_state = STATE_NOT_SETTLEMENT
+            return {
+                "state": self.current_state,
+                "tokyo_date": today_str,
+                "is_settlement": False,
+                "session": None,
             }
-            for key in ("t1_entry", "t1_exit", "t2_entry", "t2_exit"):
-                when = schedule[key]
-                if when > tokyo:
-                    return {
-                        "key": key,
-                        "label": labels[key],
-                        "at": when.isoformat(),
-                        "seconds": (when - tokyo).total_seconds(),
-                    }
-        nxt = cal.next_settlement_date(today, include_today=False)
-        when = cal.session_schedule(nxt)["t1_entry"]
+
+        # Holiday settlement date -> persist SESSION_SKIPPED
+        if info.is_holiday:
+            existing = self.storage.get_session(self.mode, today_str)
+            if existing is None:
+                bal = self.storage.compute_balance(
+                    self.mode, settings["starting_balance"]
+                )
+                sess = _build_blank_session(
+                    mode=self.mode,
+                    tokyo_date_str=today_str,
+                    d=today_d,
+                    balance_before=bal,
+                    is_synthetic=bool(quote and quote.is_synthetic),
+                    rolled_from_weekend=info.rolled_from_weekend,
+                    nominal_dates=info.nominal_dates,
+                )
+                sess["state"] = STATE_SESSION_SKIPPED
+                sess["skip_reason"] = info.holiday_reason
+                for t in sess["trades"]:
+                    t["status"] = "MISSED"
+                    t["reason"] = info.holiday_reason
+                sess["report"] = build_session_report(sess)
+                sess["updated_at"] = now_utc.isoformat()
+                existing = self.storage.upsert_session(sess)
+            self.current_session = existing
+            self.current_state = STATE_SESSION_SKIPPED
+            return {
+                "state": self.current_state,
+                "tokyo_date": today_str,
+                "is_settlement": True,
+                "session": existing,
+            }
+
+        # Settlement day: load existing session (resume on restart) or create blank
+        existing = self.storage.get_session(self.mode, today_str)
+        dirty = False
+        if existing is not None:
+            sess = existing
+        else:
+            bal = self.storage.compute_balance(self.mode, settings["starting_balance"])
+            sess = _build_blank_session(
+                mode=self.mode,
+                tokyo_date_str=today_str,
+                d=today_d,
+                balance_before=bal,
+                is_synthetic=bool(quote and quote.is_synthetic),
+                rolled_from_weekend=info.rolled_from_weekend,
+                nominal_dates=info.nominal_dates,
+            )
+
+        # Already finished?
+        if sess["state"] in (STATE_SESSION_COMPLETED, STATE_SESSION_SKIPPED):
+            self.current_session = sess
+            self.current_state = sess["state"]
+            return {
+                "state": self.current_state,
+                "tokyo_date": today_str,
+                "is_settlement": True,
+                "session": sess,
+            }
+
+        t1_entry_utc = jst_dt(today_d, T1_ENTRY_HM)
+        t1_exit_utc = jst_dt(today_d, T1_EXIT_HM)
+        t2_entry_utc = jst_dt(today_d, T2_ENTRY_HM)
+        t2_exit_utc = jst_dt(today_d, T2_EXIT_HM)
+
+        t1, t2 = sess["trades"][0], sess["trades"][1]
+
+        # Warn once if stale during active window
+        if (
+            quote is not None
+            and quote.price is not None
+            and not quote_fresh
+            and t1_entry_utc <= now_utc <= t2_exit_utc
+            and self._emitted_stale_for_date != today_str
+        ):
+            self._emitted_stale_for_date = today_str
+            self._emit(
+                "feed_stale",
+                f"Quote is STALE ({int(round(quote_age_s or 0))} s old). Not used to open or close trades.",
+                now_utc,
+            )
+
+        # Emit session_started once entering the active window
+        if (
+            now_utc >= t1_entry_utc
+            and self._emitted_started_for_date != today_str
+        ):
+            self._emitted_started_for_date = today_str
+            self._emit(
+                "session_started",
+                f"Tokyo fixing session started for {today_str}.",
+                now_utc,
+            )
+
+        # Before 09:30 JST
+        if now_utc < t1_entry_utc:
+            if quote_unavailable:
+                self.current_state = STATE_MARKET_DATA_UNAVAILABLE
+            else:
+                self.current_state = STATE_WAITING_ENTRY
+            self.current_session = sess
+            return {
+                "state": self.current_state,
+                "tokyo_date": today_str,
+                "is_settlement": True,
+                "session": sess,
+            }
+
+        # ── Trade 1: BUY 09:30 → 09:55 ──────────────────────────────────────
+        if t1["status"] == "PENDING":
+            late_s = (now_utc - t1_entry_utc).total_seconds()
+            if now_utc < t1_exit_utc:
+                if quote_fresh and late_s <= self.entry_grace_s:
+                    self._open_trade(
+                        t1,
+                        quote,  # type: ignore[arg-type]
+                        float(sess["balance_before"]),
+                        settings,
+                        now_utc,
+                        t1_entry_utc,
+                    )
+                    sess["state"] = STATE_T1_ACTIVE
+                    dirty = True
+                    self._emit(
+                        "t1_opened",
+                        f"Trade 1 BUY opened at USD/JPY {t1['entry_fill']:.3f}.",
+                        now_utc,
+                    )
+                elif late_s > self.entry_grace_s:
+                    t1["status"] = "MISSED"
+                    if quote_unavailable:
+                        t1["reason"] = (
+                            "No market data quote available within 120 s of 09:30 JST. Never back-filled."
+                        )
+                    elif not quote_fresh:
+                        t1["reason"] = (
+                            f"Latest quote was stale ({int(round(quote_age_s or 0))} s old) past the 120 s entry window. Never back-filled."
+                        )
+                    else:
+                        t1["reason"] = (
+                            "App was not running within 120 s of 09:30 JST. Never back-filled."
+                        )
+                    sess["state"] = STATE_T1_CLOSED
+                    dirty = True
+                    self._emit("entry_missed", f"Trade 1 missed: {t1['reason']}", now_utc)
+            else:
+                t1["status"] = "MISSED"
+                t1["reason"] = (
+                    "Passed 09:55 JST without a fresh quote inside the 120 s entry window. Never back-filled."
+                )
+                sess["state"] = STATE_T1_CLOSED
+                dirty = True
+                self._emit("entry_missed", f"Trade 1 missed: {t1['reason']}", now_utc)
+
+        if t1["status"] == "OPEN":
+            if quote_fresh and quote is not None and quote.price is not None:
+                if now_utc < t1_exit_utc and quote.price <= float(t1["stop_price"]):
+                    stop_note = (
+                        f"Closed at first observed price beyond stop "
+                        f"(USD/JPY {quote.price:.3f}; stop level was {float(t1['stop_price']):.3f}, "
+                        "not exact stop price)."
+                    )
+                    self._close_trade(
+                        t1,
+                        quote,
+                        settings,
+                        now_utc,
+                        exit_reason="STOP_LOSS",
+                        stop_fill_note=stop_note,
+                    )
+                    sess["state"] = STATE_T1_CLOSED
+                    dirty = True
+                    self._emit(
+                        "t1_stopped",
+                        f"Trade 1 stopped out at USD/JPY {quote.price:.3f}.",
+                        now_utc,
+                    )
+                elif now_utc >= t1_exit_utc:
+                    exit_late_s = (now_utc - t1_exit_utc).total_seconds()
+                    is_late = exit_late_s > self.entry_grace_s
+                    late_note = (
+                        f"Closed {int(round(exit_late_s))} s late at first fresh quote."
+                        if exit_late_s >= 1.0
+                        else None
+                    )
+                    if is_late:
+                        sess["warnings"].append(
+                            f"Trade 1 closed late ({int(round(exit_late_s))} s after 09:55 JST) using the first fresh observed quote."
+                        )
+                    self._close_trade(
+                        t1,
+                        quote,
+                        settings,
+                        now_utc,
+                        exit_reason="LATE_EXIT" if is_late else "TIME_EXIT",
+                        late_note=late_note,
+                    )
+                    sess["state"] = STATE_T1_CLOSED
+                    dirty = True
+                    self._emit(
+                        "t1_closed",
+                        f"Trade 1 closed at USD/JPY {t1['exit_fill']:.3f}.",
+                        now_utc,
+                    )
+                else:
+                    t1["unrealised"] = calculate_unrealised_pl(
+                        side=t1["side"],
+                        notional_usd=float(t1["notional_usd"]),
+                        entry_mid=float(t1["entry_mid"]),
+                        current_mid=float(quote.price),
+                        spread_pips=settings["spread_pips"],
+                        slippage_pips=settings["slippage_pips"],
+                        commission_usd=settings["commission"],
+                    )
+            else:
+                t1["unrealised"] = None
+
+        # ── Trade 2: SHORT 09:55 → 10:30 ────────────────────────────────────
+        if t1["status"] in ("CLOSED", "MISSED") and t2["status"] == "PENDING":
+            if now_utc >= t2_entry_utc:
+                late_s = (now_utc - t2_entry_utc).total_seconds()
+                if now_utc < t2_exit_utc:
+                    if quote_fresh and late_s <= self.entry_grace_s:
+                        bal_after_t1 = float(sess["balance_before"]) + (
+                            float(t1["net_pl"]) if t1["status"] == "CLOSED" else 0.0
+                        )
+                        self._open_trade(
+                            t2,
+                            quote,  # type: ignore[arg-type]
+                            bal_after_t1,
+                            settings,
+                            now_utc,
+                            t2_entry_utc,
+                        )
+                        sess["state"] = STATE_T2_ACTIVE
+                        dirty = True
+                        self._emit(
+                            "t2_opened",
+                            f"Trade 2 SHORT opened at USD/JPY {t2['entry_fill']:.3f}.",
+                            now_utc,
+                        )
+                    elif late_s > self.entry_grace_s:
+                        t2["status"] = "MISSED"
+                        if quote_unavailable:
+                            t2["reason"] = (
+                                "No market data quote available within 120 s of 09:55 JST. Never back-filled."
+                            )
+                        elif not quote_fresh:
+                            t2["reason"] = (
+                                f"Latest quote was stale ({int(round(quote_age_s or 0))} s old) past the 120 s entry window. Never back-filled."
+                            )
+                        else:
+                            t2["reason"] = (
+                                "App was not running within 120 s of 09:55 JST. Never back-filled."
+                            )
+                        dirty = True
+                        self._emit("entry_missed", f"Trade 2 missed: {t2['reason']}", now_utc)
+                else:
+                    t2["status"] = "MISSED"
+                    t2["reason"] = (
+                        "Passed 10:30 JST without a fresh quote inside the 120 s entry window. Never back-filled."
+                    )
+                    dirty = True
+                    self._emit("entry_missed", f"Trade 2 missed: {t2['reason']}", now_utc)
+
+        if t2["status"] == "OPEN":
+            if quote_fresh and quote is not None and quote.price is not None:
+                if now_utc < t2_exit_utc and quote.price >= float(t2["stop_price"]):
+                    stop_note = (
+                        f"Closed at first observed price beyond stop "
+                        f"(USD/JPY {quote.price:.3f}; stop level was {float(t2['stop_price']):.3f}, "
+                        "not exact stop price)."
+                    )
+                    self._close_trade(
+                        t2,
+                        quote,
+                        settings,
+                        now_utc,
+                        exit_reason="STOP_LOSS",
+                        stop_fill_note=stop_note,
+                    )
+                    dirty = True
+                    self._emit(
+                        "t2_stopped",
+                        f"Trade 2 stopped out at USD/JPY {quote.price:.3f}.",
+                        now_utc,
+                    )
+                elif now_utc >= t2_exit_utc:
+                    exit_late_s = (now_utc - t2_exit_utc).total_seconds()
+                    is_late = exit_late_s > self.entry_grace_s
+                    late_note = (
+                        f"Closed {int(round(exit_late_s))} s late at first fresh quote."
+                        if exit_late_s >= 1.0
+                        else None
+                    )
+                    if is_late:
+                        sess["warnings"].append(
+                            f"Trade 2 closed late ({int(round(exit_late_s))} s after 10:30 JST) using the first fresh observed quote."
+                        )
+                    self._close_trade(
+                        t2,
+                        quote,
+                        settings,
+                        now_utc,
+                        exit_reason="LATE_EXIT" if is_late else "TIME_EXIT",
+                        late_note=late_note,
+                    )
+                    dirty = True
+                    self._emit(
+                        "t2_closed",
+                        f"Trade 2 closed at USD/JPY {t2['exit_fill']:.3f}.",
+                        now_utc,
+                    )
+                else:
+                    t2["unrealised"] = calculate_unrealised_pl(
+                        side=t2["side"],
+                        notional_usd=float(t2["notional_usd"]),
+                        entry_mid=float(t2["entry_mid"]),
+                        current_mid=float(quote.price),
+                        spread_pips=settings["spread_pips"],
+                        slippage_pips=settings["slippage_pips"],
+                        commission_usd=settings["commission"],
+                    )
+            else:
+                t2["unrealised"] = None
+
+        # ── Finalize if both trades reached terminal state ──────────────────
+        if t1["status"] in ("CLOSED", "MISSED") and t2["status"] in ("CLOSED", "MISSED"):
+            self._recompute_session_totals(sess)
+            if t1["status"] == "MISSED" and t2["status"] == "MISSED":
+                sess["state"] = STATE_SESSION_SKIPPED
+                sess["skip_reason"] = (
+                    "No usable fresh USD/JPY quotes arrived during either entry window."
+                )
+            else:
+                sess["state"] = STATE_SESSION_COMPLETED
+            sess["report"] = build_session_report(sess)
+            dirty = True
+            self._emit(
+                "session_completed",
+                f"Session {today_str} finished ({sess['state']}).",
+                now_utc,
+            )
+
+        # Determine externally reported state
+        if sess["state"] in (STATE_SESSION_COMPLETED, STATE_SESSION_SKIPPED):
+            display_state = sess["state"]
+        elif t2["status"] == "OPEN":
+            display_state = STATE_T2_ACTIVE
+        elif t1["status"] == "OPEN":
+            display_state = STATE_T1_ACTIVE
+        elif t1["status"] in ("CLOSED", "MISSED") and t2["status"] == "PENDING":
+            display_state = (
+                STATE_MARKET_DATA_UNAVAILABLE
+                if quote_unavailable and now_utc >= t2_entry_utc
+                else STATE_T1_CLOSED
+            )
+        elif quote_unavailable and t1["status"] == "PENDING":
+            display_state = STATE_MARKET_DATA_UNAVAILABLE
+        else:
+            display_state = STATE_WAITING_ENTRY
+
+        if dirty:
+            self._recompute_session_totals(sess)
+            if sess["state"] not in (STATE_SESSION_COMPLETED, STATE_SESSION_SKIPPED):
+                sess["state"] = display_state
+            sess["updated_at"] = now_utc.isoformat()
+            sess = self.storage.upsert_session(sess)
+
+        self.current_session = sess
+        self.current_state = display_state
         return {
-            "key": "next_day",
-            "label": f"Next settlement date {nxt.isoformat()} - trade 1 entry 09:30",
-            "at": when.isoformat(),
-            "seconds": (when - tokyo).total_seconds(),
+            "state": display_state,
+            "tokyo_date": today_str,
+            "is_settlement": True,
+            "session": sess,
         }
 
-    def snapshot(self, now: datetime | None = None) -> dict[str, Any]:
-        now = now or self.market.clock()
-        tokyo = now.astimezone(cal.TOKYO)
-        today = tokyo.date()
-        market = self.market.snapshot(now)
-        settings = storage.get_settings()
-        is_settlement = cal.is_settlement_date(today)
-        s = self.session
-        trades = s["trades"] if s else []
-        unrealized = 0.0
-        open_trade = None
-        tick = self.market.tick()
-        for t in trades:
-            if t["status"] == "open" and tick is not None and t.get("entry_mid"):
-                notional = float(t["notional_usd"] or 0.0)
-                if t["direction"] == "BUY":
-                    unrealized += notional * (tick.price - t["entry_mid"]) / tick.price
-                else:
-                    unrealized += notional * (t["entry_mid"] - tick.price) / tick.price
-                open_trade = t
-        state = self.state
-        if state == STATE_WAITING and market["status"] == "UNAVAILABLE":
-            state = STATE_UNAVAILABLE
+
+def build_now_strip(
+    now_utc: datetime,
+    state: str,
+    quote_status: dict,
+    holidays_path: Path | None = None,
+    tz_choice: str = "IST",
+) -> dict:
+    """Build the single plain-English 'Now strip' sentence and upcoming event metadata."""
+    now_jst = now_utc.astimezone(JST)
+    holidays = load_holidays(holidays_path)
+    info = get_settlement_info(now_jst.date(), holidays=holidays)
+
+    zone_map = {"TOKYO": JST, "JST": JST, "IST": IST, "UTC": UTC}
+    tz_key = tz_choice.upper()
+    tz_obj = zone_map.get(tz_key, IST)
+    zone_label = "JST" if tz_obj == JST else ("IST" if tz_obj == IST else "UTC")
+
+    if info and not info.is_holiday:
+        sched = session_schedule(now_jst.date())
+        e1 = datetime.fromisoformat(sched["t1_entry_utc"])
+        x1 = datetime.fromisoformat(sched["t1_exit_utc"])
+        x2 = datetime.fromisoformat(sched["t2_exit_utc"])
+        fmt = lambda dt: dt.astimezone(tz_obj).strftime("%H:%M")
+
+        if now_utc < e1:
+            next_label = "buy"
+            next_utc = e1.isoformat()
+        elif now_utc < x1 and state not in (STATE_SESSION_COMPLETED, STATE_SESSION_SKIPPED):
+            next_label = "sell & short"
+            next_utc = x1.isoformat()
+        elif now_utc < x2 and state not in (STATE_SESSION_COMPLETED, STATE_SESSION_SKIPPED):
+            next_label = "cover"
+            next_utc = x2.isoformat()
+        else:
+            nxt = next_settlement_date(now_jst.date(), holidays=holidays, include_today=False)
+            nxt_utc = jst_dt(nxt.tokyo_date, T1_ENTRY_HM)
+            return {
+                "headline": f"Today's session ({now_jst.date().isoformat()}) is done. Next trading day: {nxt.iso_date} at {fmt(nxt_utc)} {zone_label}.",
+                "next_event_label": f"Next buy ({nxt.iso_date})",
+                "next_event_utc": nxt_utc.isoformat(),
+                "is_trading_day": True,
+                "zone_label": zone_label,
+                "schedule": sched,
+            }
+
+        extra = ""
+        if quote_status["badge"] == "UNAVAILABLE":
+            extra = " Market data unavailable — add TWELVEDATA_API_KEY to .env and restart."
+        elif quote_status["badge"] == "STALE":
+            extra = " Feed is stale; no trade opens or closes on stale quotes."
+
         return {
-            "mode": self.mode,
-            "state": state,
-            "state_label": STATE_LABELS.get(state, state),
-            "state_detail": self.state_detail,
-            "tokyo_time": tokyo.isoformat(),
-            "tokyo_date": today.isoformat(),
-            "settlement": {
-                "is_settlement_date": is_settlement,
-                "description": cal.describe_settlement(today),
-                "schedule": (
-                    {k: v.isoformat() for k, v in cal.session_schedule(today).items()}
-                    if is_settlement else None
-                ),
-                "next_settlement": cal.next_settlement_date(
-                    today, include_today=not is_settlement).isoformat(),
-            },
-            "countdown": self._next_event(now),
-            "market": market,
-            "account": self.account(),
-            "session": s,
-            "trades": trades,
-            "unrealized_pl": unrealized,
-            "open_trade": open_trade,
-            "settings": settings,
-            "warnings": (s or {}).get("warnings", []),
+            "headline": (
+                f"Trading day. Buy at {fmt(e1)}, sell {fmt(x1)}, short {fmt(x1)}, "
+                f"cover {fmt(x2)} {zone_label}. Next: {next_label}.{extra}"
+            ),
+            "next_event_label": next_label,
+            "next_event_utc": next_utc,
+            "is_trading_day": True,
+            "zone_label": zone_label,
+            "schedule": sched,
         }
+
+    nxt = next_settlement_date(now_jst.date(), holidays=holidays, include_today=False)
+    nxt_utc = jst_dt(nxt.tokyo_date, T1_ENTRY_HM)
+    nxt_sched = session_schedule(nxt.tokyo_date)
+    prefix = (
+        f"Today is a skipped holiday ({info.holiday_reason})."
+        if info and info.is_holiday
+        else "Not a settlement day."
+    )
+    return {
+        "headline": (
+            f"{prefix} Next trading day: {nxt.iso_date} "
+            f"(buy {nxt_utc.astimezone(tz_obj).strftime('%H:%M')} {zone_label} / 09:30 JST)."
+        ),
+        "next_event_label": f"Buy ({nxt.iso_date})",
+        "next_event_utc": nxt_utc.isoformat(),
+        "is_trading_day": False,
+        "zone_label": zone_label,
+        "schedule": nxt_sched,
+    }

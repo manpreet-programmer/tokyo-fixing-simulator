@@ -1,74 +1,84 @@
-"""Tick-tape rewind (feature 9): turn a recorded day back into a timeline.
+"""Rewind: replay recorded tick tape (09:20–10:40 JST) through an isolated engine."""
 
-Ticks come from the `ticks` table. Decisions come from the stored session, so
-what the Rewind tab shows is exactly what the engine did that day - it is a
-recording, never a re-simulation and never live.
-"""
 from __future__ import annotations
 
+import tempfile
 from datetime import datetime
-from typing import Any
+from pathlib import Path
+
+from app.config import HOLIDAYS_PATH, JST, UTC
+from app.engine import TradingEngine
+from app.market import Quote
+from app.storage import Storage
 
 
-def _decision(ts: str | None, kind: str, label: str, price: float | None,
-              detail: str = "", tone: str = "neutral") -> dict[str, Any] | None:
-    if not ts:
-        return None
-    return {"ts": ts, "kind": kind, "label": label, "price": price,
-            "detail": detail, "tone": tone}
+def replay_tick_tape(
+    ticks: list[dict],
+    settings: dict[str, float],
+    balance_before: float | None = None,
+    stale_threshold_s: int = 180,
+    entry_grace_s: int = 120,
+    holidays_path: Path | None = None,
+    mode: str = "replay",
+) -> dict:
+    """Replay recorded ticks step-by-step in an isolated temporary DB and capture events.
 
+    Reproduces the exact decisions and P/L of the engine that recorded those ticks.
+    """
+    if not ticks:
+        raise ValueError("No recorded ticks found for this date.")
 
-def build_rewind(mode: str, date_str: str, ticks: list[dict[str, Any]],
-                 session: dict[str, Any] | None) -> dict[str, Any]:
-    decisions: list[dict[str, Any]] = []
-    session_view: dict[str, Any] = {}
-    if session:
-        session_view = {
-            "state": session.get("state"),
-            "net_pl": session.get("net_pl"),
-            "balance_before": session.get("balance_before"),
-            "balance_after": session.get("balance_after"),
-            "warnings": session.get("warnings", []),
-        }
-        for trade in session.get("trades", []):
-            label = f"{trade.get('label')} {trade.get('direction')}"
-            status = trade.get("status")
-            if trade.get("actual_entry"):
-                decisions.append(_decision(
-                    trade.get("actual_entry"), "entry", f"{label} entered",
-                    trade.get("entry_mid"),
-                    f"stop {trade.get('stop_price', 0):.3f} - notional {trade.get('notional_usd', 0):.2f} USD",
-                    "entry"))
-            if trade.get("actual_exit"):
-                decisions.append(_decision(
-                    trade.get("actual_exit"), "exit",
-                    f"{label} exited ({trade.get('exit_reason')})",
-                    trade.get("exit_mid"),
-                    f"net {trade.get('net_pl', 0):+.4f} USD",
-                    "exit" if (trade.get("net_pl") or 0) >= 0 else "exit-down"))
-            if status in ("missed", "no_data"):
-                decisions.append(_decision(
-                    trade.get("scheduled_entry"), "missed", f"{label} missed",
-                    None, " ".join(trade.get("notes") or []), "missed"))
-        if session.get("closed_at"):
-            decisions.append(_decision(session.get("closed_at"), "complete", "Session completed",
-                                       None, f"net {session.get('net_pl', 0):+.4f} USD", "complete"))
+    sorted_ticks = sorted(ticks, key=lambda t: t["ts"])
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_storage = Storage(Path(tmpdir) / "rewind.sqlite3")
+        try:
+            init_settings = dict(settings)
+            if balance_before is not None:
+                init_settings["starting_balance"] = float(balance_before)
+            tmp_storage.update_settings(init_settings)
 
-    decisions = [d for d in decisions if d]
-    decisions.sort(key=lambda d: d["ts"])
+            engine = TradingEngine(
+                storage=tmp_storage,
+                mode=mode,
+                stale_threshold_s=stale_threshold_s,
+                entry_grace_s=entry_grace_s,
+                holidays_path=holidays_path or HOLIDAYS_PATH,
+                record_ticks=False,
+            )
 
-    return {
-        "mode": mode,
-        "tokyo_date": date_str,
-        "label": "recorded, not live",
-        "ticks": ticks,
-        "tick_count": len(ticks),
-        "decisions": decisions,
-        "session": session_view,
-        "first_ts": ticks[0]["ts"] if ticks else None,
-        "last_ts": ticks[-1]["ts"] if ticks else None,
-        "note": (
-            "This is a recording of the ticks the engine received and the decisions it made. "
-            "It is not a new simulation and not live market data."
-        ),
-    }
+            timeline: list[dict] = []
+            final_result: dict | None = None
+            for tick in sorted_ticks:
+                ts_utc = datetime.fromisoformat(tick["ts"].replace("Z", "+00:00")).astimezone(UTC)
+                q = Quote(
+                    price=float(tick["price"]),
+                    ts=ts_utc,
+                    source=str(tick.get("source", "recorded")),
+                    provider_label="Recorded tick tape",
+                    is_synthetic=True,
+                )
+                res = engine.step(ts_utc, q)
+                evts = engine.pop_events()
+                final_result = res
+                timeline.append(
+                    {
+                        "ts_utc": ts_utc.isoformat(),
+                        "hm_jst": ts_utc.astimezone(JST).strftime("%H:%M:%S"),
+                        "price": float(tick["price"]),
+                        "source": str(tick.get("source", "recorded")),
+                        "state": res["state"],
+                        "events": evts,
+                    }
+                )
+
+            return {
+                "banner": "Recorded, not live.",
+                "trust": "provisional",
+                "session_date": sorted_ticks[0]["session_date"],
+                "tick_count": len(sorted_ticks),
+                "timeline": timeline,
+                "final_state": final_result["state"] if final_result else None,
+                "session": final_result["session"] if final_result else None,
+            }
+        finally:
+            tmp_storage.close()

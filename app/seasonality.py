@@ -1,159 +1,151 @@
-"""Seasonality around the fixing, from an imported candle file (feature 8).
+"""Seasonality description across ALL days in the dataset (not just settlement dates)."""
 
-Descriptive only: average move 09:30->09:55 and 09:55->10:30 in pips, grouped
-by month, weekday, year and across every day in the file (not only the
-settlement dates), plus the average path 09:00->11:00 in 5-minute steps with a
-band across days. Nothing is extrapolated; every cell reports its own n.
-"""
 from __future__ import annotations
 
-from bisect import bisect_right
-from datetime import datetime, time, timedelta
-from typing import Any
+from collections import defaultdict
+from datetime import datetime, timedelta
 
-from . import calendar_utils as cal
-from .csvdata import Candle
+from app.calendar_utils import load_holidays, settlement_dates_in_range
+from app.config import HOLIDAYS_PATH, PIP
+from app.csvdata import Dataset
 
-PATH_START_MIN = 9 * 60
-PATH_END_MIN = 11 * 60
-PATH_STEP_MIN = 5
 MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-WEEKDAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+WEEKDAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 
 
-def _covering(times: list[datetime], candles: list[Candle], when: datetime,
-              interval_seconds: float) -> int | None:
-    idx = bisect_right(times, when) - 1
-    if idx < 0:
-        return None
-    if (when - candles[idx].dt).total_seconds() < max(interval_seconds, 1.0):
-        return idx
-    return None
+def _mean(vals: list[float]) -> float | None:
+    return round(sum(vals) / len(vals), 2) if vals else None
 
 
-def _mean(values: list[float]) -> float | None:
-    return sum(values) / len(values) if values else None
+def compute_seasonality(dataset: Dataset) -> dict:
+    """Compute average pre/post-fixing pip moves by month, weekday, year, and 5m path."""
+    if not dataset.start_date or not dataset.end_date:
+        return {"banner": "Description, not proof.", "total_days": 0}
 
-
-def _sd(values: list[float]) -> float:
-    n = len(values)
-    if n < 2:
-        return 0.0
-    m = sum(values) / n
-    return (sum((v - m) ** 2 for v in values) / (n - 1)) ** 0.5
-
-
-def _group_rows(records: list[dict[str, Any]], key_fn, order: list[str]) -> list[dict[str, Any]]:
-    buckets: dict[str, list[dict[str, Any]]] = {}
-    for rec in records:
-        buckets.setdefault(key_fn(rec), []).append(rec)
-    rows = []
-    for key in order:
-        if key not in buckets:
-            continue
-        items = buckets[key]
-        m1 = [r["m1"] for r in items]
-        m2 = [r["m2"] for r in items]
-        rows.append({
-            "key": key,
-            "n": len(items),
-            "mean1": _mean(m1),
-            "mean2": _mean(m2),
-            "up1_pct": 100.0 * sum(1 for v in m1 if v > 0) / len(m1),
-            "down2_pct": 100.0 * sum(1 for v in m2 if v < 0) / len(m2),
-            "sd1": _sd(m1),
-            "sd2": _sd(m2),
-        })
-    return rows
-
-
-def build_seasonality(candles: list[Candle], interval_seconds: float) -> dict[str, Any]:
-    if not candles:
-        raise ValueError("No candles supplied.")
-    interval = float(interval_seconds or 0) or 300.0
-
-    by_day: dict[str, list[Candle]] = {}
-    for c in candles:
-        by_day.setdefault(c.dt.astimezone(cal.TOKYO).date().isoformat(), []).append(c)
-
-    records: list[dict[str, Any]] = []
-    path_points: list[list[float]] = []
-    path_times: list[str] = []
-    for i in range(PATH_START_MIN, PATH_END_MIN + 1, PATH_STEP_MIN):
-        path_times.append(f"{i // 60:02d}:{i % 60:02d}")
-
-    for date_str in sorted(by_day):
-        day = by_day[date_str]
-        day.sort(key=lambda c: c.dt)
-        times = [c.dt.astimezone(cal.TOKYO) for c in day]
-        d = datetime.fromisoformat(date_str).date()
-
-        i930 = _covering(times, day, cal.at_tokyo(d, time(9, 30)), interval)
-        i955 = _covering(times, day, cal.at_tokyo(d, time(9, 55)), interval)
-        i1030 = _covering(times, day, cal.at_tokyo(d, time(10, 30)), interval)
-        if i930 is not None and i955 is not None and i1030 is not None:
-            p930 = day[i930].open
-            p955 = day[i955].open
-            p1030 = day[i1030].open
-            records.append({
-                "date": date_str,
-                "month": MONTH_NAMES[d.month - 1],
-                "weekday": WEEKDAY_NAMES[d.weekday()],
-                "year": str(d.year),
-                "m1": (p955 - p930) * 100.0,
-                "m2": (p1030 - p955) * 100.0,
-                "settlement": cal.is_settlement_date(d),
-            })
-
-        base_idx = _covering(times, day, cal.at_tokyo(d, time(9, 0)), interval)
-        if base_idx is None:
-            continue
-        base = day[base_idx].open
-        row: list[float] = []
-        for i in range(PATH_START_MIN, PATH_END_MIN + 1, PATH_STEP_MIN):
-            idx = _covering(times, day, cal.at_tokyo(d, time(i // 60, i % 60)), interval)
-            row.append((day[idx].open - base) * 100.0 if idx is not None else float("nan"))
-        path_points.append(row)
-
-    if not records:
-        raise ValueError("No day in this file has candles covering 09:30, 09:55 and 10:30 Tokyo.")
-
-    month_order = [m for m in MONTH_NAMES]
-    weekday_order = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    year_order = sorted({r["year"] for r in records})
-
-    groups = {
-        "all": _group_rows(records, lambda r: "All days", ["All days"]),
-        "month": _group_rows(records, lambda r: r["month"], month_order),
-        "weekday": _group_rows(records, lambda r: r["weekday"], weekday_order),
-        "year": _group_rows(records, lambda r: r["year"], year_order),
+    holidays = load_holidays(HOLIDAYS_PATH)
+    settlement_set = {
+        info.tokyo_date
+        for info in settlement_dates_in_range(dataset.start_date, dataset.end_date, holidays=holidays)
+        if not info.is_holiday
     }
 
-    path_mean: list[float | None] = []
-    path_lo: list[float | None] = []
-    path_hi: list[float | None] = []
-    path_n: list[int] = []
-    for col in range(len(path_times)):
-        vals = [row[col] for row in path_points if row[col] == row[col]]  # drop NaN
-        if not vals:
-            path_mean.append(None); path_lo.append(None); path_hi.append(None); path_n.append(0)
-            continue
-        m = sum(vals) / len(vals)
-        s = _sd(vals)
-        path_mean.append(m); path_lo.append(m - s); path_hi.append(m + s); path_n.append(len(vals))
+    by_month_pre: dict[int, list[float]] = defaultdict(list)
+    by_month_post: dict[int, list[float]] = defaultdict(list)
+    by_wd_pre: dict[int, list[float]] = defaultdict(list)
+    by_wd_post: dict[int, list[float]] = defaultdict(list)
+    by_year_pre: dict[int, list[float]] = defaultdict(list)
+    by_year_post: dict[int, list[float]] = defaultdict(list)
 
-    settlement_days = sum(1 for r in records if r["settlement"])
+    # 5-minute slots from 09:00 to 11:00 JST inclusive (25 slots)
+    slots: list[tuple[int, int]] = []
+    cur = datetime(2000, 1, 1, 9, 0)
+    end = datetime(2000, 1, 1, 11, 0)
+    while cur <= end:
+        slots.append((cur.hour, cur.minute))
+        cur += timedelta(minutes=5)
+
+    path_all: dict[tuple[int, int], list[float]] = defaultdict(list)
+    path_settle: dict[tuple[int, int], list[float]] = defaultdict(list)
+
+    days_used = 0
+    settlement_days_used = 0
+
+    for d, hm_map in sorted(dataset.by_date_hm.items()):
+        c0900 = hm_map.get((9, 0))
+        c0930 = hm_map.get((9, 30))
+        c0955 = hm_map.get((9, 55))
+        c1030 = hm_map.get((10, 30))
+        is_settle = d in settlement_set
+
+        if c0930 and c0955:
+            days_used += 1
+            if is_settle:
+                settlement_days_used += 1
+            pre = (c0955.open - c0930.open) / PIP
+            by_month_pre[d.month].append(pre)
+            if d.weekday() < 5:
+                by_wd_pre[d.weekday()].append(pre)
+            by_year_pre[d.year].append(pre)
+
+        if c0955 and c1030:
+            post = (c1030.open - c0955.open) / PIP
+            by_month_post[d.month].append(post)
+            if d.weekday() < 5:
+                by_wd_post[d.weekday()].append(post)
+            by_year_post[d.year].append(post)
+
+        base = c0900 or c0930
+        if base:
+            for slot in slots:
+                c = hm_map.get(slot)
+                if c:
+                    diff = (c.open - base.open) / PIP
+                    path_all[slot].append(diff)
+                    if is_settle:
+                        path_settle[slot].append(diff)
+
+    by_month = [
+        {
+            "label": MONTH_NAMES[m - 1],
+            "month": m,
+            "pre_pips": _mean(by_month_pre[m]),
+            "pre_n": len(by_month_pre[m]),
+            "post_pips": _mean(by_month_post[m]),
+            "post_n": len(by_month_post[m]),
+        }
+        for m in range(1, 13)
+    ]
+
+    by_weekday = [
+        {
+            "label": WEEKDAY_NAMES[w],
+            "weekday": w,
+            "pre_pips": _mean(by_wd_pre[w]),
+            "pre_n": len(by_wd_pre[w]),
+            "post_pips": _mean(by_wd_post[w]),
+            "post_n": len(by_wd_post[w]),
+        }
+        for w in range(5)
+    ]
+
+    years = sorted(set(by_year_pre.keys()) | set(by_year_post.keys()))
+    by_year = [
+        {
+            "label": str(y),
+            "year": y,
+            "pre_pips": _mean(by_year_pre[y]),
+            "pre_n": len(by_year_pre[y]),
+            "post_pips": _mean(by_year_post[y]),
+            "post_n": len(by_year_post[y]),
+        }
+        for y in years
+    ]
+
+    intraday_path = [
+        {
+            "hm_jst": f"{h:02d}:{m:02d}",
+            "all_days_pips": _mean(path_all[(h, m)]),
+            "all_days_n": len(path_all[(h, m)]),
+            "settlement_days_pips": _mean(path_settle[(h, m)]),
+            "settlement_days_n": len(path_settle[(h, m)]),
+        }
+        for h, m in slots
+    ]
+
     return {
-        "label": "description, not proof",
-        "days": len(records),
-        "settlement_days": settlement_days,
-        "non_settlement_days": len(records) - settlement_days,
-        "groups": groups,
-        "path": {"times": path_times, "mean": path_mean, "lo": path_lo, "hi": path_hi,
-                 "n": path_n, "band": "mean +/- 1 standard deviation across days"},
+        "banner": "Description, not proof.",
+        "dataset_label": dataset.label,
+        "is_synthetic": dataset.is_synthetic,
+        "trust": "provisional" if dataset.is_synthetic else "validated",
+        "total_days": len(dataset.by_date),
+        "days_with_fixing_window": days_used,
+        "settlement_days_used": settlement_days_used,
+        "by_month": by_month,
+        "by_weekday": by_weekday,
+        "by_year": by_year,
+        "intraday_path": intraday_path,
         "note": (
-            "Every day in the file that has candles covering 09:30, 09:55 and 10:30 Tokyo is "
-            "included, not only the 5/10/15/20/25/30 settlement dates. Pips are USD/JPY pips "
-            "(0.01). Cells with a small n are noise."
+            "Covers every day present in the CSV (not just settlement dates). "
+            "Intraday path shows mean pips from 09:00 JST open (or 09:30 if 09:00 is missing)."
         ),
     }

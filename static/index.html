@@ -1,561 +1,565 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tokyo Fixing Strategy Simulator</title>
-<link rel="stylesheet" href="style.css?v=6">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Tokyo Fixing Sim — USD/JPY virtual simulator</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2314161A'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23F7F6F2' stroke-width='2'/%3E%3Cline x1='16' y1='16' x2='16' y2='10' stroke='%23F7F6F2' stroke-width='2' stroke-linecap='round'/%3E%3Cline x1='16' y1='16' x2='21' y2='16' stroke='%230E7C5A' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <a href="#main-content" class="skip-link">Skip to content</a>
 
-<header class="topbar">
-  <div class="brand">
-    <div class="mark">TF</div>
-    <div class="brand-text">
-      <h1>Tokyo Fixing Strategy Simulator</h1>
-      <p class="sub">Virtual USD/JPY · Revelio Tokyo Fixing rules · Asia/Tokyo scheduling</p>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+            <rect width="32" height="32" rx="6" fill="#14161A"/>
+            <circle cx="16" cy="16" r="9" fill="none" stroke="#F7F6F2" stroke-width="2"/>
+            <line x1="16" y1="16" x2="16" y2="10" stroke="#F7F6F2" stroke-width="2" stroke-linecap="round"/>
+            <line x1="16" y1="16" x2="21" y2="16" stroke="#0E7C5A" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span class="brand-name">Tokyo Fixing Sim</span>
+        </div>
+        <span class="sim-note">USD/JPY · Simulation only</span>
+        <span id="replay-banner-pill" class="mode-pill mode-replay hidden">REPLAY — not live</span>
+      </div>
+
+      <div class="header-controls">
+        <div class="tz-switch" role="group" aria-label="Display timezone">
+          <button type="button" class="tz-btn" data-tz="TOKYO">Tokyo</button>
+          <button type="button" class="tz-btn active" data-tz="IST">IST</button>
+          <button type="button" class="tz-btn" data-tz="UTC">UTC</button>
+        </div>
+        <button type="button" id="btn-tour" class="icon-btn" aria-label="Show quick tour" title="Quick tour">?</button>
+        <button type="button" id="btn-settings" class="btn-secondary" aria-controls="settings-panel">Settings</button>
+      </div>
     </div>
+
+    <nav class="tab-bar" role="tablist" aria-label="Primary views">
+      <button type="button" class="tab-btn active" role="tab" data-tab="today" aria-selected="true">Today</button>
+      <button type="button" class="tab-btn" role="tab" data-tab="backtest" aria-selected="false">Backtest</button>
+      <button type="button" class="tab-btn" role="tab" data-tab="analysis" aria-selected="false">Analysis</button>
+      <button type="button" class="tab-btn" role="tab" data-tab="lab" aria-selected="false">Lab</button>
+      <button type="button" class="tab-btn" role="tab" data-tab="history" aria-selected="false">History</button>
+    </nav>
+  </header>
+
+  <div id="since-banner" class="since-banner hidden" role="status">
+    <span id="since-text"></span>
+    <button type="button" id="btn-dismiss-since" class="btn-text">Dismiss</button>
   </div>
-  <div class="top-right">
-    <button class="btn small war-open" id="warOpen" title="Full-screen live view for the session window">War room</button>
-    <span class="pill" id="sourcePill" title="Configured market data source">source: …</span>
-    <span class="pill" id="connPill" title="Feed connection state">connecting…</span>
-    <div class="clock">
-      <span id="tokyoClock">--:--:--</span>
-      <small>Tokyo time</small>
-    </div>
-  </div>
-</header>
 
-<nav class="tabs" role="tablist">
-  <button class="tab active" data-tab="dashboard" role="tab">Dashboard</button>
-  <button class="tab" data-tab="backtest" role="tab">Backtest</button>
-  <button class="tab" data-tab="analysis" role="tab">Analysis</button>
-  <button class="tab" data-tab="audit" role="tab">Audit</button>
-  <button class="tab" data-tab="variant" role="tab">Variant lab</button>
-  <button class="tab" data-tab="seasonality" role="tab">Seasonality</button>
-  <button class="tab" data-tab="rewind" role="tab">Rewind</button>
-  <button class="tab" data-tab="history" role="tab">Session history</button>
-  <button class="tab" data-tab="settings" role="tab">Settings</button>
-</nav>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-<div id="globalBanner" class="banner hidden"></div>
-
-<main>
-
-  <!-- ================= DASHBOARD ================= -->
-  <section class="tab-panel active" id="panel-dashboard">
-
-    <div class="kpi-row" id="kpiRow">
-      <div class="kpi kpi-lead">
-        <div class="kpi-label">Virtual balance</div>
-        <div class="kpi-value" id="kpiBalance">—</div>
-        <div class="kpi-foot"><span id="kpiBalanceFoot">—</span>
-          <span class="trust" id="kpiTrust">no data</span></div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Sessions completed</div>
-        <div class="kpi-value" id="kpiSessions">—</div>
-        <div class="kpi-foot" id="kpiSessionsFoot">—</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Hit rate: both movements</div>
-        <div class="kpi-value" id="kpiHitRate">—</div>
-        <div class="kpi-foot" id="kpiHitFoot">—</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Net after costs</div>
-        <div class="kpi-value" id="kpiNet">—</div>
-        <div class="kpi-foot" id="kpiNetFoot">—</div>
-      </div>
-      <div class="kpi kpi-range">
-        <div class="kpi-label">True hit rate could be</div>
-        <div class="kpi-value" id="kpiRange">—</div>
-        <div class="kpi-foot" id="kpiRangeFoot">a range, not a forecast</div>
-      </div>
-    </div>
-
-    <div class="grid grid-3">
-
-      <article class="card card-market">
-        <header class="card-head">
-          <h2>Market overview</h2>
-          <span class="chip" id="marketStatusChip">—</span>
-        </header>
-        <div class="price-block">
-          <div class="price" id="livePrice">—</div>
-          <div class="price-meta">
-            <span id="priceChange" class="delta">—</span>
-            <span class="muted" id="symbolLabel">USD/JPY</span>
+  <main id="main-content" class="container">
+    <!-- ── TODAY ──────────────────────────────────────────────────────────── -->
+    <section id="tab-today" class="tab-panel active" role="tabpanel" aria-label="Today">
+      <div class="today-hero">
+        <div class="clock-block">
+          <div class="hero-label">
+            Tokyo time (Asia/Tokyo) · <span class="glossary" tabindex="0" data-term="Tokyo fixing — the 09:55 Tokyo time window when banks settle USD/JPY orders.">Tokyo fixing</span> at 09:55
+          </div>
+          <div id="today-tokyo-clock" class="giant-clock mono" aria-live="off">--:--:--</div>
+          <div class="clock-sub">
+            <span id="today-local-clock" class="mono">Local: --:--:--</span>
+            <span class="dot">·</span>
+            <span id="today-utc-clock" class="mono">UTC: --:--:--</span>
           </div>
         </div>
-        <dl class="kv">
-          <div><dt>Quote timestamp</dt><dd id="quoteTime">—</dd></div>
-          <div><dt>Quote age</dt><dd id="quoteAge">—</dd></div>
-          <div><dt>Provider</dt><dd id="providerName">—</dd></div>
-          <div><dt>Transport</dt><dd id="transportName">—</dd></div>
-          <div><dt>Bid / Ask</dt><dd id="bidAsk">midpoint only</dd></div>
-          <div><dt>Tokyo date</dt><dd id="tokyoDate">—</dd></div>
-        </dl>
-        <p class="fine" id="marketDetail">—</p>
-      </article>
-
-      <article class="card card-strategy">
-        <header class="card-head">
-          <h2>Strategy status</h2>
-          <span class="chip chip-state" id="stateChip">—</span>
-        </header>
-        <div class="state-title" id="stateLabel">—</div>
-        <p class="state-detail" id="stateDetail">—</p>
-        <div class="countdown">
-          <div class="cd-value" id="countdownValue">—</div>
-          <div class="cd-label" id="countdownLabel">no scheduled event</div>
+        <div class="hero-actions">
+          <span id="today-engine-state" class="state-pill">Loading…</span>
+          <button type="button" id="btn-war-room" class="btn-primary">Open war room</button>
         </div>
-        <ol class="timeline" id="timeline"></ol>
-        <p class="fine" id="settlementNote">—</p>
-      </article>
+      </div>
 
-      <article class="card card-account">
-        <header class="card-head">
-          <h2>Virtual account</h2>
-          <span class="chip" id="accountModeChip">live</span>
-        </header>
-        <div class="balance">
-          <span class="balance-value" id="accountBalance">—</span>
-          <span class="balance-label">USD · no leverage</span>
+      <div class="now-strip" aria-live="polite">
+        <p id="today-now-sentence" class="now-sentence">Loading today's schedule…</p>
+        <p id="today-countdown" class="now-countdown mono"></p>
+      </div>
+
+      <div class="band quote-band">
+        <div class="band-main">
+          <div class="field-label">
+            Live quote
+            <button type="button" class="explain-btn" data-explain="The latest USD/JPY price from your configured data source. Quotes older than 180 s are marked STALE and never used to trade." aria-label="Explain live quote">?</button>
+          </div>
+          <div class="price-row">
+            <span id="today-price" class="price-big mono">USD/JPY —</span>
+            <button type="button" id="copy-today-price" class="copy-btn" data-copy="" title="Copy price" aria-label="Copy USD/JPY price">Copy</button>
+            <span id="today-quote-badge" class="badge badge-blocked">UNAVAILABLE</span>
+            <span id="today-quote-trust" class="trust trust-blocked">blocked</span>
+          </div>
+          <div id="today-quote-meta" class="meta-line">Checking data feed…</div>
         </div>
-        <dl class="kv kv-2">
-          <div><dt>Starting balance</dt><dd id="acctStart">—</dd></div>
-          <div><dt>Total return</dt><dd id="acctReturn">—</dd></div>
-          <div><dt>Today</dt><dd id="acctToday">—</dd></div>
-          <div><dt>Total P/L</dt><dd id="acctTotal">—</dd></div>
-          <div><dt>Sessions</dt><dd id="acctSessions">—</dd></div>
-          <div><dt>Win / loss</dt><dd id="acctWinLoss">—</dd></div>
-        </dl>
-      </article>
-    </div>
+        <div id="today-quote-error" class="inline-note hidden"></div>
+      </div>
 
-    <div class="grid">
-      <article class="card">
-        <header class="card-head">
-          <h2>Live trade monitor</h2>
-          <span class="chip" id="unrealChip">unrealized —</span>
-        </header>
-        <div class="table-wrap">
-          <table class="trades" id="tradeTable">
-            <thead>
-              <tr>
-                <th>Trade</th><th>Status</th><th>Entry</th><th>Entry px</th>
-                <th>Now / exit px</th><th>Stop</th><th>Exit at</th><th>Unrealized / net</th>
-              </tr>
-            </thead>
-            <tbody><tr><td colspan="8" class="empty">No session today.</td></tr></tbody>
-          </table>
+      <div class="band">
+        <div class="section-head">
+          <h2>Session timeline</h2>
+          <span id="today-timeline-tz" class="muted">Shown in Asia/Tokyo and IST</span>
         </div>
-        <p class="fine">All positions are simulated. No brokerage connection exists in this app.</p>
-      </article>
+        <ol id="today-timeline" class="timeline-list" aria-label="Four session events">
+          <!-- populated by app.js -->
+        </ol>
+      </div>
 
-      <article class="card">
-        <header class="card-head"><h2>Session report</h2></header>
-        <div class="report" id="sessionReport">
-          <p class="empty">A report is written when a session completes.</p>
+      <div class="band">
+        <div class="section-head">
+          <h2>Virtual account <span id="today-book-label" class="muted">(live book)</span></h2>
+          <span id="today-account-trust" class="trust trust-blocked">no data</span>
         </div>
-        <div class="warn-list" id="warnList"></div>
-      </article>
-    </div>
-  </section>
+        <div class="metric-row metric-row-3">
+          <div class="metric-item">
+            <div class="field-label">
+              Virtual balance
+              <button type="button" class="explain-btn" data-explain="Starting balance plus the net P/L of every completed session in this book. No leverage is ever used." aria-label="Explain virtual balance">?</button>
+            </div>
+            <div class="val-line">
+              <strong id="today-balance" class="metric-val mono">$100.00 USD</strong>
+              <button type="button" class="copy-btn" data-copy-target="today-balance" aria-label="Copy balance">Copy</button>
+            </div>
+            <div id="today-balance-inr" class="metric-sub mono">≈ ₹8,400 · approx — not a live rate</div>
+          </div>
 
-  <!-- ================= BACKTEST ================= -->
-  <section class="tab-panel" id="panel-backtest">
-    <article class="card">
-      <header class="card-head">
-        <h2>Historical backtest</h2>
-        <span class="chip">5-minute or finer USD/JPY candles</span>
-      </header>
-      <div class="form-row">
-        <label class="field">
-          <span>CSV file</span>
-          <input type="file" id="btFile" accept=".csv,text/csv">
-        </label>
-        <label class="field">
-          <span>Timestamps are in</span>
-          <select id="btTz">
-            <option value="UTC" selected>UTC</option>
-            <option value="Asia/Tokyo">Asia/Tokyo</option>
-            <option value="Asia/Kolkata">Asia/Kolkata</option>
-            <option value="Europe/London">Europe/London</option>
-            <option value="America/New_York">America/New_York</option>
+          <div class="metric-item">
+            <div class="field-label">
+              Today's net P/L
+              <button type="button" class="explain-btn" data-explain="Net result of today's completed trades after spread, slippage, and commission." aria-label="Explain today's P/L">?</button>
+            </div>
+            <div class="val-line">
+              <strong id="today-pl" class="metric-val mono">— $0.00 (0.00%)</strong>
+            </div>
+            <div id="today-pl-sub" class="metric-sub">No completed trade today yet.</div>
+          </div>
+
+          <div class="metric-item">
+            <div class="field-label">
+              Total net P/L
+              <button type="button" class="explain-btn" data-explain="Sum of net P/L across all completed sessions in the current book (live or replay)." aria-label="Explain total P/L">?</button>
+            </div>
+            <div class="val-line">
+              <strong id="today-total-pl" class="metric-val mono">— $0.00 (0.00%)</strong>
+            </div>
+            <div id="today-total-sub" class="metric-sub">0 completed sessions · 0 skipped</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="today-why-band" class="band hidden">
+        <h2>Why this happened</h2>
+        <div id="today-why-list" class="why-list"></div>
+      </div>
+    </section>
+
+    <!-- ── BACKTEST ───────────────────────────────────────────────────────── -->
+    <section id="tab-backtest" class="tab-panel" role="tabpanel" aria-label="Backtest">
+      <div class="screen-head">
+        <div>
+          <h1>Historical backtest</h1>
+          <p class="screen-sub">Does the same mechanical rule make money after costs on 5-minute USD/JPY candles?</p>
+        </div>
+        <button type="button" id="btn-run-sample" class="btn-primary">Run sample backtest (SYNTHETIC)</button>
+      </div>
+
+      <div class="upload-bar" id="csv-dropzone">
+        <div class="upload-copy">
+          <strong>Upload 5-minute USD/JPY CSV</strong>
+          <span class="muted">Columns: <code>datetime, open, high, low, close</code> (optional <code>bid, ask</code>; or <code>date</code> + <code>time</code>). Drop a file here or pick one.</span>
+        </div>
+        <div class="upload-controls">
+          <label class="inline-field">
+            <span>CSV timezone</span>
+            <select id="bt-tz-select">
+              <option value="UTC" selected>UTC</option>
+              <option value="Asia/Tokyo">Asia/Tokyo (JST)</option>
+              <option value="Asia/Kolkata">Asia/Kolkata (IST)</option>
+              <option value="Europe/London">Europe/London</option>
+              <option value="America/New_York">America/New_York</option>
+            </select>
+          </label>
+          <input type="file" id="bt-file-input" accept=".csv,text/csv" class="hidden">
+          <button type="button" id="btn-pick-csv" class="btn-secondary">Choose CSV</button>
+        </div>
+      </div>
+
+      <div id="bt-error" class="inline-error hidden" role="alert"></div>
+
+      <div id="bt-empty" class="empty-state">
+        <p>No sessions yet. Run the bundled sample backtest to see the whole flow.</p>
+        <p class="muted">The bundled sample is a seeded random walk labelled SYNTHETIC — it has no Tokyo-fixing edge.</p>
+        <button type="button" id="btn-run-sample-empty" class="btn-primary">Run sample backtest</button>
+      </div>
+
+      <div id="bt-results" class="hidden">
+        <div id="bt-dataset-banner" class="dataset-banner"></div>
+
+        <div class="band">
+          <div class="metric-row metric-row-3" id="bt-kpis"></div>
+        </div>
+
+        <div class="band">
+          <div class="section-head">
+            <h2>Equity curve and drawdown</h2>
+            <span class="muted">Hover chart to inspect a session</span>
+          </div>
+          <div id="bt-chart-wrap" class="chart-wrap">
+            <svg id="bt-equity-svg" viewBox="0 0 820 300" role="img" aria-label="Equity curve with drawdown shading"></svg>
+            <div id="bt-chart-tip" class="chart-tip hidden"></div>
+          </div>
+          <div class="legend-row">
+            <span><i class="swatch sw-strategy"></i>Strategy</span>
+            <span><i class="swatch sw-buy"></i>Always buy 09:30→10:30</span>
+            <span><i class="swatch sw-flat"></i>Do nothing</span>
+            <span><i class="swatch sw-dd"></i>Drawdown</span>
+          </div>
+        </div>
+
+        <div class="band">
+          <div class="section-head">
+            <h2>What if costs were…</h2>
+            <span id="bt-breakeven" class="muted mono">Breakeven spread: —</span>
+          </div>
+          <div class="slider-grid">
+            <label class="slider-field">
+              <span>Spread: <strong id="slider-spread-val" class="mono">1.0 pips</strong></span>
+              <input type="range" id="slider-spread" min="0" max="10" step="0.1" value="1.0">
+            </label>
+            <label class="slider-field">
+              <span>Slippage per side: <strong id="slider-slip-val" class="mono">0.2 pips</strong></span>
+              <input type="range" id="slider-slip" min="0" max="5" step="0.1" value="0.2">
+            </label>
+          </div>
+          <div id="bt-reprice-out" class="reprice-out"></div>
+        </div>
+
+        <div class="band">
+          <h2>Baseline comparison</h2>
+          <div class="table-wrap">
+            <table id="bt-baselines-table">
+              <thead><tr><th>Approach</th><th>Ending balance</th><th>Net P/L</th><th>Return</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <details class="band details-block">
+          <summary>Details: monthly table, yearly table, skipped dates, and warnings</summary>
+          <div class="details-inner">
+            <h3>Yearly breakdown</h3>
+            <div class="table-wrap"><table id="bt-yearly-table"><thead><tr><th>Year</th><th>Sessions</th><th>Trades</th><th>Win rate</th><th>Gross P/L</th><th>Costs</th><th>Net P/L</th></tr></thead><tbody></tbody></table></div>
+            <h3>Monthly breakdown</h3>
+            <div class="table-wrap"><table id="bt-monthly-table"><thead><tr><th>Month</th><th>Sessions</th><th>Trades</th><th>Win rate</th><th>Gross P/L</th><th>Costs</th><th>Net P/L</th></tr></thead><tbody></tbody></table></div>
+            <h3>Skipped settlement dates</h3>
+            <div class="table-wrap"><table id="bt-skipped-table"><thead><tr><th>Date (JST)</th><th>Reason</th></tr></thead><tbody></tbody></table></div>
+            <div id="bt-warnings-wrap"></div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ── ANALYSIS ───────────────────────────────────────────────────────── -->
+    <section id="tab-analysis" class="tab-panel" role="tabpanel" aria-label="Analysis">
+      <div class="screen-head">
+        <div>
+          <h1>Analysis</h1>
+          <p class="screen-sub">Separating direction from profitability, with honest uncertainty ranges.</p>
+        </div>
+        <label class="inline-field">
+          <span>Book</span>
+          <select id="analysis-mode-select">
+            <option value="backtest" selected>Backtest</option>
+            <option value="live">Live simulation</option>
+            <option value="replay">Replay</option>
+            <option value="all">All books</option>
           </select>
         </label>
-        <label class="field">
-          <span>Label (optional)</span>
-          <input type="text" id="btLabel" placeholder="e.g. real 2024 H1 data">
-        </label>
-        <div class="form-actions">
-          <button class="btn primary" id="btRun">Run backtest</button>
-          <button class="btn" id="btSample">Run bundled sample</button>
-          <a class="btn ghost" href="/sample/SYNTHETIC_usdjpy_5m_sample.csv" download>Download sample CSV</a>
+      </div>
+
+      <div class="hypotheses-strip">
+        <p><strong>Hypothesis 1 (not a fact):</strong> dollar demand around the Tokyo fixing pushes USD/JPY up from 09:30 to 09:55 JST.</p>
+        <p><strong>Hypothesis 2 (not a fact):</strong> some of that move fades from 09:55 to 10:30 JST.</p>
+      </div>
+
+      <div id="analysis-empty" class="empty-state hidden">
+        <p>No completed sessions in this book yet. Run the bundled sample backtest to populate Analysis.</p>
+      </div>
+
+      <div id="analysis-body" class="hidden">
+        <div class="band confidence-band">
+          <div class="section-head">
+            <h2>Does it really work?</h2>
+            <span id="analysis-trust" class="trust trust-provisional">provisional</span>
+          </div>
+          <p id="analysis-sample-line" class="bold-statement"></p>
+          <div id="analysis-ci-charts" class="ci-charts"></div>
+          <p class="muted">A range is not a forecast. Past sample rates carry wide uncertainty when session counts are small.</p>
+        </div>
+
+        <div id="analysis-disagree" class="disagree-note hidden"></div>
+
+        <div class="band">
+          <h2>Direction (ignores costs and stops)</h2>
+          <div id="analysis-direction-list" class="qa-list"></div>
+        </div>
+
+        <div class="band">
+          <h2>Profitability (after spread, slippage, commission, and stops)</h2>
+          <div id="analysis-profit-list" class="qa-list"></div>
         </div>
       </div>
-      <p class="fine">
-        Required columns: <code>datetime,open,high,low,close</code> (optionally <code>bid,ask</code>).
-        A <code># label: …</code> comment line is shown as the dataset label. The bundled sample is
-        synthetic test data with no Tokyo-fixing effect; use it to check the software, not the strategy.
-      </p>
-      <div id="btStatus" class="status-line"></div>
-    </article>
+    </section>
 
-    <article class="card" id="historyCard">
-      <header class="card-head"><h2>Get real history</h2><span class="chip">Twelve Data · needs TWELVEDATA_API_KEY</span></header>
-      <div class="form-row">
-        <label class="field"><span>From (UTC)</span><input type="date" id="histStart" value="2024-01-01"></label>
-        <label class="field"><span>To (UTC)</span><input type="date" id="histEnd" value="2024-03-31"></label>
-        <div class="form-actions">
-          <button class="btn primary" id="histDownload">Get real history</button>
+    <!-- ── LAB ────────────────────────────────────────────────────────────── -->
+    <section id="tab-lab" class="tab-panel" role="tabpanel" aria-label="Lab">
+      <div class="screen-head">
+        <div>
+          <h1>Lab</h1>
+          <p class="screen-sub">Four checks to test assumptions — one tool at a time.</p>
         </div>
       </div>
-      <p class="status-line" id="histStatus">Downloads real 5-minute USD/JPY candles from Twelve Data into data/history/. With no API key it stops and says so.</p>
-      <div class="form-row" style="margin-top:8px">
-        <label class="field"><span>Downloaded files</span><select id="histFiles"></select></label>
-        <div class="form-actions"><button class="btn" id="histScore">Score data quality</button></div>
+
+      <div class="subtab-bar" role="tablist" aria-label="Lab tools">
+        <button type="button" class="subtab-btn active" role="tab" data-lab="audit" aria-selected="true">Blindfold audit</button>
+        <button type="button" class="subtab-btn" role="tab" data-lab="variants" aria-selected="false">Variant lab</button>
+        <button type="button" class="subtab-btn" role="tab" data-lab="seasonality" aria-selected="false">Seasonality</button>
+        <button type="button" class="subtab-btn" role="tab" data-lab="rewind" aria-selected="false">Rewind</button>
       </div>
-      <div id="histQuality"></div>
-    </article>
 
-    <div id="btResults" class="hidden">
-      <div class="grid grid-4" id="btTiles"></div>
+      <!-- Blindfold audit -->
+      <div id="lab-audit" class="lab-panel active">
+        <div class="toolbar">
+          <label class="inline-field">
+            <span>Settlement date</span>
+            <select id="audit-date-select"></select>
+          </label>
+          <button type="button" id="btn-audit-reveal" class="btn-primary">Reveal the future</button>
+          <button type="button" id="btn-audit-hide" class="btn-secondary hidden">Re-blindfold</button>
+        </div>
+        <div id="audit-content"></div>
+      </div>
 
-      <article class="card" id="btCostCard">
-        <header class="card-head"><h2>What if costs were...</h2><span class="chip" id="btCostChip"></span></header>
-        <div class="cost-panel">
-          <label class="slider-field"><span>Spread <b id="btSpreadVal">1.0</b> pips</span>
-            <input type="range" id="btSpread" min="0" max="5" step="0.1" value="1"></label>
-          <label class="slider-field"><span>Slippage <b id="btSlipVal">0.2</b> pips</span>
-            <input type="range" id="btSlip" min="0" max="2" step="0.1" value="0.2"></label>
-          <div class="cost-readout">
-            <div><span class="k">Net P/L at these costs</span><b id="btCostNet">—</b></div>
-            <div><span class="k">Breakeven spread</span><b id="btCostBe">—</b></div>
+      <!-- Variant lab -->
+      <div id="lab-variants" class="lab-panel">
+        <div class="label-strip">Variant, not a discovery — default strategy rules are never modified.</div>
+        <div id="variant-checkboxes" class="check-grid"></div>
+        <div class="toolbar">
+          <button type="button" id="btn-run-variants" class="btn-primary">Run variant comparison</button>
+        </div>
+        <div id="variant-results"></div>
+      </div>
+
+      <!-- Seasonality -->
+      <div id="lab-seasonality" class="lab-panel">
+        <div class="label-strip">Description, not proof — covers every day in the CSV, not only settlement dates.</div>
+        <div id="seasonality-content"></div>
+      </div>
+
+      <!-- Rewind -->
+      <div id="lab-rewind" class="lab-panel">
+        <div class="label-strip">Recorded, not live — replays the 09:20–10:40 JST tick tape stored in SQLite.</div>
+        <div class="toolbar">
+          <label class="inline-field">
+            <span>Recorded date</span>
+            <select id="rewind-date-select"></select>
+          </label>
+          <label class="inline-field">
+            <span>Speed</span>
+            <select id="rewind-speed-select">
+              <option value="1">1× real pace</option>
+              <option value="5">5×</option>
+              <option value="20" selected>20×</option>
+              <option value="instant">Instant</option>
+            </select>
+          </label>
+          <button type="button" id="btn-rewind-play" class="btn-primary">Play recorded day</button>
+          <button type="button" id="btn-rewind-reset" class="btn-secondary">Reset</button>
+        </div>
+        <div id="rewind-content"></div>
+      </div>
+    </section>
+
+    <!-- ── HISTORY ────────────────────────────────────────────────────────── -->
+    <section id="tab-history" class="tab-panel" role="tabpanel" aria-label="History">
+      <div class="screen-head">
+        <div>
+          <h1>Session history</h1>
+          <p class="screen-sub">Separate books for live, replay, and backtest sessions, with journal notes and report cards.</p>
+        </div>
+        <div class="head-actions">
+          <label class="inline-field">
+            <span>Book</span>
+            <select id="history-mode-select">
+              <option value="all" selected>All books</option>
+              <option value="live">Live</option>
+              <option value="replay">Replay</option>
+              <option value="backtest">Backtest</option>
+            </select>
+          </label>
+          <a id="btn-export-csv" href="/api/sessions.csv?mode=all" class="btn-secondary" download="tokyo_fixing_sessions.csv">Export CSV</a>
+          <button type="button" id="btn-clear-book" class="btn-secondary">Clear book</button>
+        </div>
+      </div>
+
+      <div id="clear-confirm" class="inline-confirm hidden">
+        <span id="clear-confirm-text">Clear sessions in this book?</span>
+        <button type="button" id="btn-clear-yes" class="btn-danger">Confirm clear</button>
+        <button type="button" id="btn-clear-no" class="btn-secondary">Cancel</button>
+      </div>
+
+      <div class="band fetch-band">
+        <div class="fetch-row">
+          <div>
+            <strong>Get real history from Twelve Data</strong>
+            <p class="muted">Downloads 5-minute USD/JPY bars using <code>TWELVEDATA_API_KEY</code> and assigns each day a quality badge (good / ok / poor).</p>
+          </div>
+          <div class="fetch-controls">
+            <label class="inline-field">
+              <span>Days</span>
+              <input type="number" id="fetch-days" value="30" min="1" max="365" class="num-input">
+            </label>
+            <button type="button" id="btn-fetch-history" class="btn-primary">Get real history</button>
           </div>
         </div>
-        <div id="btCostChart" class="chart"></div>
-        <p class="fine" id="btCostNote">Every point is the same backtest re-run with only the spread changed.</p>
-      </article>
-
-      <article class="card" id="btQualityCard">
-        <header class="card-head"><h2>Data quality of the days used</h2><span class="chip" id="btQualityChip"></span></header>
-        <div id="btQuality" class="meta-list"></div>
-      </article>
-      <article class="card">
-        <header class="card-head"><h2>Equity curve</h2><span class="chip" id="btPeriod"></span></header>
-        <div id="btChart" class="chart"></div>
-      </article>
-      <div class="grid grid-2">
-        <article class="card">
-          <header class="card-head"><h2>Monthly performance</h2></header>
-          <div class="table-wrap"><table class="trades" id="btMonthly"></table></div>
-        </article>
-        <article class="card">
-          <header class="card-head"><h2>Yearly performance</h2></header>
-          <div class="table-wrap"><table class="trades" id="btYearly"></table></div>
-        </article>
+        <div id="fetch-status" class="hidden"></div>
       </div>
-      <article class="card">
-        <header class="card-head"><h2>Dataset, skipped dates and method</h2></header>
-        <div id="btMeta" class="meta-list"></div>
-      </article>
-    </div>
-  </section>
 
-  <!-- ================= ANALYSIS ================= -->
-  <section class="tab-panel" id="panel-analysis">
-    <article class="card">
-      <header class="card-head">
-        <h2>The six questions</h2>
-        <span class="chip" id="analysisDate"></span>
-      </header>
-      <div class="table-wrap">
-        <table class="trades" id="questionTable">
-          <thead><tr><th>Question</th><th>Live simulation</th><th>Historical backtest</th></tr></thead>
+      <div id="history-empty" class="empty-state hidden">
+        <p>No sessions yet. Run the bundled sample backtest to see the whole flow.</p>
+      </div>
+
+      <div class="table-wrap" id="history-table-wrap">
+        <table id="history-table">
+          <thead>
+            <tr>
+              <th>Date (JST)</th>
+              <th>Book</th>
+              <th>State</th>
+              <th>Trust</th>
+              <th>Net P/L</th>
+              <th>Balance after</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
           <tbody></tbody>
         </table>
       </div>
-      <p class="fine">
-        Directional hits and profitability are reported separately on purpose: being right about the
-        direction and making money after costs are different things.
-      </p>
-      <div class="form-actions" style="margin-top:10px">
-        <a class="btn primary" href="/report-card/analysis" target="_blank" rel="noopener">Open the one-page report card</a>
-      </div>
-    </article>
+    </section>
+  </main>
 
-    <article class="card" id="confidenceCard">
-      <header class="card-head"><h2>Does it really work? How sure are we?</h2><span class="chip">95% ranges from the stored data</span></header>
-      <div id="confidenceBody"></div>
-      <p class="fine">A range of uncertainty is not a forecast. It only says how little the data pins down.</p>
-    </article>
-
-    <article class="card" id="anCostCard">
-      <header class="card-head"><h2>What if costs were...</h2><span class="chip" id="anCostChip"></span></header>
-      <div class="cost-panel">
-        <label class="slider-field"><span>Spread <b id="anSpreadVal">1.0</b> pips</span>
-          <input type="range" id="anSpread" min="0" max="5" step="0.1" value="1"></label>
-        <label class="slider-field"><span>Slippage <b id="anSlipVal">0.2</b> pips</span>
-          <input type="range" id="anSlip" min="0" max="2" step="0.1" value="0.2"></label>
-        <div class="cost-readout">
-          <div><span class="k">Net P/L at these costs</span><b id="anCostNet">—</b></div>
-          <div><span class="k">Breakeven spread</span><b id="anCostBe">—</b></div>
-        </div>
-      </div>
-      <div id="anCostChart" class="chart"></div>
-      <p class="fine">Runs the latest backtest again with the sliders; it is the same data and the same rule.</p>
-    </article>
-
-    <div class="grid grid-3" id="analysisTiles"></div>
-
-    <article class="card">
-      <header class="card-head"><h2>Verdicts</h2></header>
-      <ul class="verdicts" id="verdictList"></ul>
-      <ul class="caveats" id="caveatList"></ul>
-    </article>
-  </section>
-
-  <!-- ================= HISTORY ================= -->
-  <section class="tab-panel" id="panel-history">
-    <article class="card">
-      <header class="card-head">
-        <h2>Session history</h2>
-        <div class="head-actions">
-          <button class="btn small" data-mode="live">Export live CSV</button>
-          <button class="btn small" data-mode="replay">Export replay CSV</button>
-          <button class="btn small" data-mode="all">Export all CSV</button>
-        </div>
-      </header>
-      <div class="table-wrap">
-        <table class="trades" id="historyTable">
-          <thead>
-            <tr>
-              <th>Tokyo date</th><th>Mode</th><th>State</th>
-              <th>T1 entry</th><th>T1 exit</th><th>T2 entry</th><th>T2 exit</th>
-              <th>Gross</th><th>Costs</th><th>Net</th><th>Balance</th>
-            </tr>
-          </thead>
-          <tbody><tr><td colspan="11" class="empty">No stored sessions yet.</td></tr></tbody>
-        </table>
-      </div>
-      <p class="fine">Stored locally in SQLite; results survive a restart. Click a row for its full report.</p>
-    </article>
-    <article class="card hidden" id="historyDetailCard">
-      <header class="card-head"><h2 id="historyDetailTitle">Session</h2></header>
-      <div class="report" id="historyDetail"></div>
-    </article>
-  </section>
-
-  <!-- ================= SETTINGS ================= -->
-  <section class="tab-panel" id="panel-settings">
-    <div class="grid grid-2">
-      <article class="card">
-        <header class="card-head"><h2>Virtual account &amp; cost assumptions</h2></header>
-        <form id="settingsForm" class="settings-form">
-          <label class="field"><span>Starting balance (USD)</span>
-            <input type="number" step="0.01" min="1" name="starting_balance"></label>
-          <label class="field"><span>Notional fraction of balance (≤ 1.0, no leverage)</span>
-            <input type="number" step="0.01" min="0.01" max="1" name="notional_fraction"></label>
-          <label class="field"><span>Spread assumption (pips, 1 pip = 0.01 JPY)</span>
-            <input type="number" step="0.1" min="0" max="50" name="spread_pips"></label>
-          <label class="field"><span>Estimated slippage (pips, applied on entry and exit)</span>
-            <input type="number" step="0.1" min="0" max="50" name="slippage_pips"></label>
-          <label class="field"><span>Commission per round-turn trade (USD)</span>
-            <input type="number" step="0.01" min="0" max="100" name="commission_usd"></label>
-          <label class="field"><span>Stop loss (%)</span>
-            <input type="number" step="0.05" min="0.05" max="20" name="stop_loss_pct"></label>
-          <div class="form-actions">
-            <button class="btn primary" type="submit">Save settings</button>
-            <span class="status-line" id="settingsStatus"></span>
-          </div>
-        </form>
-        <p class="fine">
-          Settings apply to the next trade. Changing the starting balance does not rewrite past sessions;
-          the current balance is the starting balance plus the net result of completed sessions.
-        </p>
-      </article>
-
-      <article class="card">
-        <header class="card-head"><h2>Data feed</h2></header>
-        <dl class="kv" id="feedInfo"></dl>
-        <div class="form-actions">
-          <button class="btn" id="feedRestart">Restart feed / reconnect</button>
-          <button class="btn danger" id="clearReplay">Clear replay sessions</button>
-        </div>
-        <p class="fine">
-          The provider, API key and polling intervals are set in <code>.env</code> and require a restart
-          of the app. This page cannot invent prices: with no key you will see “market data unavailable”.
-        </p>
-      </article>
+  <!-- ── SETTINGS SLIDE-OVER ──────────────────────────────────────────────── -->
+  <div id="settings-backdrop" class="backdrop hidden"></div>
+  <aside id="settings-panel" class="slide-over hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="slide-head">
+      <h2 id="settings-title">Settings</h2>
+      <button type="button" id="btn-close-settings" class="btn-secondary">Close</button>
     </div>
-  </section>
-
-
-  <!-- ================= AUDIT ================= -->
-  <section class="tab-panel" id="panel-audit">
-    <article class="card">
-      <header class="card-head"><h2>Blindfold audit</h2><span class="chip">what the engine had at 09:30:00</span></header>
-      <div class="form-row">
-        <label class="field"><span>Source</span><select id="auditSource"></select></label>
-        <label class="field"><span>Settlement day</span><select id="auditDate"></select></label>
-        <div class="form-actions">
-          <button class="btn primary" id="auditLoad">Load the audit</button>
-          <button class="btn" id="auditReveal">Reveal the future</button>
-        </div>
+    <p class="muted">Changes apply to new sessions and backtests. Out-of-range values are rejected.</p>
+    <form id="settings-form" class="settings-form" novalidate>
+      <label>
+        <span>Starting balance (USD)</span>
+        <input type="number" name="starting_balance" step="0.01" min="1" max="10000000">
+        <small>Valid: $1.00 to $10,000,000.00 USD</small>
+      </label>
+      <label>
+        <span>Notional fraction (no leverage)</span>
+        <input type="number" name="notional_fraction" step="0.05" min="0.01" max="1">
+        <small>Valid: 0.01 to 1.00 (1.00 = full balance, never leveraged)</small>
+      </label>
+      <label>
+        <span>Spread (pips)</span>
+        <input type="number" name="spread_pips" step="0.1" min="0" max="50">
+        <small>Valid: 0.0 to 50.0 pips (half on entry, half on exit)</small>
+      </label>
+      <label>
+        <span>Slippage per side (pips)</span>
+        <input type="number" name="slippage_pips" step="0.1" min="0" max="50">
+        <small>Valid: 0.0 to 50.0 pips (applied on entry AND exit)</small>
+      </label>
+      <label>
+        <span>Commission per round-turn (USD)</span>
+        <input type="number" name="commission" step="0.01" min="0" max="500">
+        <small>Valid: $0.00 to $500.00 USD</small>
+      </label>
+      <label>
+        <span>Stop loss (%)</span>
+        <input type="number" name="stop_loss_pct" step="0.05" min="0.05" max="20">
+        <small>Valid: 0.05% to 20.0% from entry fill</small>
+      </label>
+      <label>
+        <span>USD → INR rate <em class="muted">(approx — not a live rate)</em></span>
+        <input type="number" name="usd_inr_rate" step="0.5" min="1" max="500">
+        <small>Valid: 1 to 500 INR per $1.00 USD</small>
+      </label>
+      <div id="settings-error" class="inline-error hidden" role="alert"></div>
+      <div class="slide-actions">
+        <button type="submit" class="btn-primary">Save settings</button>
       </div>
-      <p class="fine" id="auditNote">Everything after the decision is hidden until you press "Reveal the future".</p>
-    </article>
-    <div id="auditResult" class="hidden">
-      <article class="card">
-        <header class="card-head"><h2 id="auditTitle">Decision at 09:30</h2><span class="chip" id="auditChip"></span></header>
-        <div class="audit-decision" id="auditDecision"></div>
-        <p class="fine" id="auditBasis"></p>
-      </article>
-      <article class="card">
-        <header class="card-head"><h2>What the engine could see at the decision</h2><span class="chip" id="auditBeforeChip"></span></header>
-        <div class="table-wrap"><table class="trades" id="auditBefore"></table></div>
-      </article>
-      <article class="card" id="auditAfterCard">
-        <header class="card-head"><h2>After the decision</h2><span class="chip" id="auditAfterChip"></span></header>
-        <div class="table-wrap"><table class="trades" id="auditAfter"></table></div>
-      </article>
-    </div>
-  </section>
+    </form>
 
-  <!-- ================= VARIANT LAB ================= -->
-  <section class="tab-panel" id="panel-variant">
-    <article class="card">
-      <header class="card-head"><h2>Variant lab</h2><span class="chip warn">variant, not a discovery</span></header>
-      <p class="fine" style="margin-top:0">Tick a change, run it on the same candles and the same costs as the last backtest, and compare it with the original rule. The original rule is never modified.</p>
-      <div class="variant-toggles" id="variantToggles"></div>
-      <div class="form-actions">
-        <button class="btn primary" id="variantRun">Run variant</button>
-        <button class="btn" id="variantReset">Reset to the original rule</button>
-        <span class="status-line" id="variantStatus"></span>
+    <hr class="hairline">
+    <div class="backup-section">
+      <h3>Backup and restore database</h3>
+      <p class="muted">Export or restore all settings, sessions, backtest runs, tick tape, and notes as one JSON file.</p>
+      <div class="backup-actions">
+        <a href="/api/backup" class="btn-secondary" download="tokyo_fixing_backup.json">Download backup JSON</a>
+        <input type="file" id="restore-file-input" accept=".json,application/json" class="hidden">
+        <button type="button" id="btn-restore-backup" class="btn-secondary">Restore from JSON</button>
       </div>
-    </article>
-    <div id="variantResult" class="hidden">
-      <div class="grid grid-2 variant-cmp" id="variantCards"></div>
-      <article class="card">
-        <header class="card-head"><h2>Look-ahead check</h2><span class="chip ok">reads nothing after the decision</span></header>
-        <div id="variantLookAhead" class="meta-list"></div>
-      </article>
+      <div id="restore-status" class="hidden"></div>
     </div>
-  </section>
+  </aside>
 
-  <!-- ================= SEASONALITY ================= -->
-  <section class="tab-panel" id="panel-seasonality">
-    <article class="card">
-      <header class="card-head"><h2>Seasonality around the fixing</h2><span class="chip">description, not proof</span></header>
-      <div class="form-actions">
-        <button class="btn primary" id="seaLoad">Build from the latest backtest dataset</button>
-        <span class="status-line" id="seaStatus"></span>
+  <!-- ── WAR ROOM OVERLAY ─────────────────────────────────────────────────── -->
+  <div id="war-room" class="war-room hidden" role="dialog" aria-modal="true" aria-label="War room">
+    <div class="wr-head">
+      <div class="wr-brand">Tokyo Fixing Sim · War room (05:50–07:10 IST window)</div>
+      <div class="wr-controls">
+        <label class="wr-toggle"><input type="checkbox" id="wr-sound-toggle"> Audio beep</label>
+        <button type="button" id="wr-mute-btn" class="btn-secondary">Mute</button>
+        <button type="button" id="wr-notify-btn" class="btn-secondary">Enable notifications</button>
+        <button type="button" id="wr-close-btn" class="btn-secondary">Exit war room</button>
       </div>
-      <p class="fine">Uses every day in the file that has candles covering 09:30, 09:55 and 10:30 Tokyo, not only the settlement dates. Cells show the number and the count behind it.</p>
-    </article>
-    <div id="seaResult" class="hidden">
-      <article class="card">
-        <header class="card-head"><h2>Average path 09:00 to 11:00</h2><span class="chip" id="seaPathChip"></span></header>
-        <div id="seaPath" class="chart"></div>
-        <p class="fine">Pips from the 09:00 open. Shaded band is the mean +/- one standard deviation across days.</p>
-      </article>
-      <article class="card"><header class="card-head"><h2>By month</h2><span class="chip">pips, average move</span></header><div id="seaMonth"></div></article>
-      <article class="card"><header class="card-head"><h2>By weekday</h2></header><div id="seaWeekday"></div></article>
-      <article class="card"><header class="card-head"><h2>By year</h2></header><div id="seaYear"></div></article>
-      <article class="card"><header class="card-head"><h2>All days together</h2></header><div id="seaAll"></div></article>
     </div>
-  </section>
-
-  <!-- ================= REWIND ================= -->
-  <section class="tab-panel" id="panel-rewind">
-    <article class="card">
-      <header class="card-head"><h2>Tick-tape rewind</h2><span class="chip warn">recorded, not live</span></header>
-      <div class="form-row">
-        <label class="field"><span>Recorded day</span><select id="rewindDay"></select></label>
-        <label class="field"><span>Speed</span>
-          <select id="rewindSpeed">
-            <option value="30">30 ticks per second</option>
-            <option value="10" selected>10 ticks per second</option>
-            <option value="3">3 ticks per second</option>
-            <option value="1">1 tick per second</option>
-          </select></label>
-        <div class="form-actions">
-          <button class="btn primary" id="rewindLoad">Load the tape</button>
-          <button class="btn" id="rewindPlay" disabled>Play</button>
-          <button class="btn" id="rewindReset" disabled>Reset</button>
-        </div>
+    <div class="wr-main">
+      <div class="wr-clock-wrap">
+        <div class="muted">Asia/Tokyo</div>
+        <div id="wr-tokyo-clock" class="wr-clock mono">--:--:--</div>
+        <div id="wr-local-clock" class="wr-local mono">IST: --:--:--</div>
+        <div id="wr-countdown" class="wr-countdown mono"></div>
       </div>
-      <p class="fine">The tape is every tick the engine received between 09:20 and 10:40 Tokyo. Playing it back shows the decisions the engine made that day.</p>
-    </article>
-    <div id="rewindStage" class="hidden">
-      <div class="grid grid-2">
-        <article class="card">
-          <header class="card-head"><h2>Now</h2><span class="chip" id="rewindClock">—</span></header>
-          <div id="rewindNow" class="rewind-now">—</div>
-          <div id="rewindPnl" class="rewind-pnl"></div>
-        </article>
-        <article class="card">
-          <header class="card-head"><h2>Decisions</h2><span class="chip" id="rewindChip"></span></header>
-          <ol id="rewindDecisions" class="rewind-decisions"></ol>
-        </article>
+      <div class="wr-price-wrap">
+        <div id="wr-price" class="wr-price mono">USD/JPY —</div>
+        <div id="wr-quote-badge" class="badge badge-blocked">UNAVAILABLE</div>
+        <div id="wr-open-pos" class="wr-pos"></div>
       </div>
-      <article class="card">
-        <header class="card-head"><h2>Tick tape</h2><span class="chip" id="rewindProgress"></span></header>
-        <div id="rewindTape" class="tape"></div>
-      </article>
-    </div>
-  </section>
-
-</main>
-
-
-<div id="warRoom" class="war-room hidden" role="dialog" aria-modal="true" aria-label="War room live view">
-  <div class="war-top">
-    <div>
-      <div class="war-kicker">War room · <span id="warMode">live</span></div>
-      <div class="war-date" id="warDate">—</div>
-    </div>
-    <div class="war-actions">
-      <button class="btn small" id="warAlertsBtn">Enable alerts</button>
-      <button class="btn small" id="warMuteBtn">Sound on</button>
-      <button class="btn small primary" id="warClose">Close war room</button>
+      <ol id="wr-checklist" class="wr-checklist"></ol>
     </div>
   </div>
-  <div class="war-main">
-    <div class="war-clock" id="warClock">--:--:--</div>
-    <div class="war-countdown"><span id="warCountdown">—</span><small id="warCountdownLabel">no scheduled event</small></div>
-  </div>
-  <div class="war-grid">
-    <div class="war-block">
-      <div class="war-label">USD/JPY</div>
-      <div class="war-price" id="warPrice">—</div>
-      <div class="war-sub" id="warMarket">—</div>
-    </div>
-    <div class="war-block">
-      <div class="war-label">Open position</div>
-      <div class="war-pos" id="warPosition">flat</div>
-      <div class="war-sub" id="warUnreal">—</div>
-    </div>
-    <div class="war-block war-events">
-      <div class="war-label">Session events</div>
-      <ol id="warEvents" class="war-checklist"></ol>
+
+  <!-- ── FIRST-RUN TOUR MODAL ─────────────────────────────────────────────── -->
+  <div id="tour-backdrop" class="backdrop hidden"></div>
+  <div id="tour-modal" class="tour-modal hidden" role="dialog" aria-modal="true" aria-labelledby="tour-title">
+    <div class="tour-step-meta" id="tour-progress">Card 1 of 4</div>
+    <h2 id="tour-title"></h2>
+    <p id="tour-body"></p>
+    <div class="tour-actions">
+      <button type="button" id="btn-tour-skip" class="btn-text">Close tour</button>
+      <div class="tour-nav">
+        <button type="button" id="btn-tour-prev" class="btn-secondary">Back</button>
+        <button type="button" id="btn-tour-next" class="btn-primary">Next</button>
+      </div>
     </div>
   </div>
-  <div class="war-foot" id="warFoot">—</div>
-</div>
 
-<footer>
-  <span id="buildStamp">build</span>
-  <span class="sep">·</span>
-  <span>Educational simulation only — no brokerage, no orders, no real money.</span>
-  <span class="sep">·</span>
-  <span>Not investment advice.</span>
-</footer>
+  <!-- ── EXPLAIN POPOVER ──────────────────────────────────────────────────── -->
+  <div id="explain-box" class="explain-box hidden" role="status">
+    <span id="explain-text"></span>
+    <button type="button" id="btn-close-explain" class="btn-text" aria-label="Close explanation">Close</button>
+  </div>
 
-<script src="app.js?v=6"></script>
+  <script src="/static/app.js"></script>
 </body>
 </html>

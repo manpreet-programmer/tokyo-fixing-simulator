@@ -1,179 +1,179 @@
-"""Blindfold audit (feature 1): what the engine had at 09:30, and nothing more.
+"""Blindfold audit: reveals strictly nothing past 09:30:00 JST until requested."""
 
-The payload is built in two halves. `before` holds only data at or before the
-decision time; `after` is empty unless the caller asked to reveal the future.
-The selftest asserts that no row in `before` carries a timestamp after the
-decision time and that `after` stays empty while `revealed` is false.
-"""
 from __future__ import annotations
 
-from bisect import bisect_right
-from datetime import datetime, time
-from typing import Any
+from datetime import date, time
+from pathlib import Path
 
-from . import calendar_utils as cal
-from .csvdata import Candle
-
-WINDOW_START_MIN = 9 * 60 + 20
-WINDOW_END_MIN = 10 * 60 + 40
+from app.accounting import compute_notional_usd, compute_stop_price, entry_fill_price
+from app.backtest import run_backtest
+from app.config import HOLIDAYS_PATH, IST, JST, T1_ENTRY_HM, T2_EXIT_HM, UTC
+from app.csvdata import Dataset
 
 
-def _covering(times: list[datetime], candles: list[Candle], when: datetime,
-              interval_seconds: float) -> int | None:
-    idx = bisect_right(times, when) - 1
-    if idx < 0:
-        return None
-    if (when - candles[idx].dt).total_seconds() < max(interval_seconds, 1.0):
-        return idx
-    return None
+def list_auditable_dates(dataset: Dataset) -> list[dict]:
+    """List settlement dates in the dataset that contain at least the 09:30 JST candle."""
+    from app.calendar_utils import load_holidays, settlement_dates_in_range
 
-
-def _row(c: Candle, note: str = "") -> dict[str, Any]:
-    return {
-        "ts": c.dt.astimezone(cal.TOKYO).isoformat(),
-        "ts_utc": c.dt.isoformat(),
-        "open": c.open,
-        "high": c.high,
-        "low": c.low,
-        "close": c.close,
-        "note": note,
-    }
-
-
-def build_backtest_audit(candles: list[Candle], interval_seconds: float, date_str: str,
-                         reveal: bool = False,
-                         session: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Audit one settlement day of a backtest run."""
-    day = [c for c in candles if c.dt.astimezone(cal.TOKYO).date().isoformat() == date_str]
-    if not day:
-        raise ValueError(f"No candles for {date_str} in this dataset.")
-    day.sort(key=lambda c: c.dt)
-    times = [c.dt.astimezone(cal.TOKYO) for c in day]
-    d = datetime.fromisoformat(date_str).date()
-    interval = float(interval_seconds or 0) or 300.0
-
-    decision_at = cal.at_tokyo(d, time(9, 30))
-    i930 = _covering(times, day, decision_at, interval)
-    if i930 is None:
-        raise ValueError(f"No candle covers 09:30 Tokyo on {date_str}.")
-
-    i0900 = _covering(times, day, cal.at_tokyo(d, time(9, 0)), interval)
-    start = i0900 if i0900 is not None else 0
-
-    before = [_row(day[i]) for i in range(start, i930 + 1)]
-    decision_candle = day[i930]
-
-    after_all = [c for c in day if c.dt > decision_candle.dt
-                 and c.dt.astimezone(cal.TOKYO).hour * 60 + c.dt.astimezone(cal.TOKYO).minute
-                 <= WINDOW_END_MIN]
-    after = [_row(c) for c in after_all] if reveal else []
-
-    trade = None
-    if session:
-        for t in session.get("trades", []):
-            if t.get("label") == "T1":
-                trade = t
-                break
-
-    decision = {
-        "ts": decision_at.isoformat(),
-        "price": decision_candle.open,
-        "basis": "open of the candle covering 09:30 Asia/Tokyo",
-        "candle_ts": decision_candle.dt.isoformat(),
-        "direction": "BUY",
-    }
-    if trade:
-        decision.update({
-            "entry_price_used": trade.get("entry_mid"),
-            "stop_price": trade.get("stop_price"),
-            "notional_usd": trade.get("notional_usd"),
-            "trade_status": trade.get("status"),
-        })
-
-    notes = [
-        "Rows above are the candles the engine could see at 09:30:00 Tokyo: 09:00 through the 09:30 candle.",
-        "The entry price is the open of the 09:30 candle. No later candle was read to make the decision.",
-    ]
-    if not reveal:
-        notes.append(
-            f"{len(after_all)} candle(s) after 09:30:00 are hidden. Press 'Reveal the future' to show them."
+    if not dataset.start_date or not dataset.end_date:
+        return []
+    holidays = load_holidays(HOLIDAYS_PATH)
+    out = []
+    for info in settlement_dates_in_range(dataset.start_date, dataset.end_date, holidays=holidays):
+        day_hm = dataset.by_date_hm.get(info.tokyo_date, {})
+        has_0930 = T1_ENTRY_HM in day_hm
+        out.append(
+            {
+                "tokyo_date": info.iso_date,
+                "is_holiday": info.is_holiday,
+                "has_0930": has_0930,
+                "quality": dataset.quality_by_date.get(info.iso_date, {}).get("badge", "poor"),
+            }
         )
+    return out
 
-    return {
-        "source": "backtest",
-        "date": date_str,
-        "decision_time": decision_at.isoformat(),
-        "revealed": bool(reveal),
-        "basis": decision["basis"],
-        "before": before,
-        "decision": decision,
-        "after": after,
-        "after_count": len(after_all),
-        "notes": notes,
+
+def build_blindfold_audit(
+    dataset: Dataset,
+    tokyo_date_str: str,
+    settings: dict[str, float],
+    reveal: bool = False,
+    holidays_path: Path | None = None,
+) -> dict:
+    """Return moment-by-moment audit view for a single settlement date.
+
+    When reveal=False, NO candle after 09:30:00 JST is included in the response,
+    and even for the 09:30 candle itself only its OPEN price is exposed (not H/L/C!).
+    """
+    try:
+        target_d = date.fromisoformat(tokyo_date_str)
+    except ValueError as exc:
+        raise ValueError(f"Invalid date '{tokyo_date_str}'. Use YYYY-MM-DD.") from exc
+
+    day_candles = dataset.by_date.get(target_d, [])
+    if not day_candles:
+        raise ValueError(f"No candles found in '{dataset.label}' for {tokyo_date_str}.")
+
+    decision_time = time(T1_ENTRY_HM[0], T1_ENTRY_HM[1], 0)
+    visible_start = time(9, 0, 0)
+    end_time = time(T2_EXIT_HM[0], T2_EXIT_HM[1], 0)
+
+    seen_before_decision = []
+    decision_candle = None
+
+    for c in day_candles:
+        t = c.ts_jst.time()
+        if t < visible_start:
+            continue
+        if t < decision_time:
+            seen_before_decision.append(
+                {
+                    "ts_utc": c.ts_utc.isoformat(),
+                    "hm_jst": c.ts_jst.strftime("%H:%M:%S"),
+                    "hm_ist": c.ts_jst.astimezone(IST).strftime("%H:%M:%S"),
+                    "hm_utc": c.ts_utc.astimezone(UTC).strftime("%H:%M:%S"),
+                    "open": c.open,
+                    "high": c.high,
+                    "low": c.low,
+                    "close": c.close,
+                    "bid": c.bid,
+                    "ask": c.ask,
+                    "note": "Completed before 09:30:00 JST",
+                }
+            )
+        elif t == decision_time:
+            decision_candle = c
+        elif t > decision_time:
+            # Strictly ignored when reveal=False
+            continue
+
+    decision_entry = None
+    if decision_candle is not None:
+        ef = entry_fill_price(
+            "LONG",
+            decision_candle.open,
+            settings["spread_pips"],
+            settings["slippage_pips"],
+        )
+        stop = compute_stop_price("LONG", ef, settings["stop_loss_pct"])
+        notional = compute_notional_usd(
+            settings["starting_balance"], settings["notional_fraction"]
+        )
+        # Note: at 09:30:00 exact decision instant, only OPEN is known — never expose H/L/C of 09:30 bar while blindfolded!
+        decision_entry = {
+            "ts_utc": decision_candle.ts_utc.isoformat(),
+            "hm_jst": decision_candle.ts_jst.strftime("%H:%M:%S"),
+            "hm_ist": decision_candle.ts_jst.astimezone(IST).strftime("%H:%M:%S"),
+            "hm_utc": decision_candle.ts_utc.astimezone(UTC).strftime("%H:%M:%S"),
+            "entry_mid_open": decision_candle.open,
+            "entry_fill": ef,
+            "stop_price": stop,
+            "notional_usd": notional,
+            "bid": decision_candle.bid,
+            "ask": decision_candle.ask,
+            "explanation": (
+                "At 09:30:00 JST the engine sees only the opening quote of the 09:30 candle "
+                "(high, low, and close of that bar happen after 09:30:00 and remain hidden)."
+            ),
+        }
+
+    payload: dict = {
+        "tokyo_date": tokyo_date_str,
+        "dataset_label": dataset.label,
+        "is_synthetic": dataset.is_synthetic,
+        "trust": "provisional" if dataset.is_synthetic else "validated",
+        "decision_cutoff_jst": "09:30:00",
+        "revealed": reveal,
+        "candles_before_decision": seen_before_decision,
+        "decision_quote": decision_entry,
+        "hidden_notice": (
+            "Everything after 09:30:00 JST is withheld behind the blindfold."
+            if not reveal
+            else "Future candles revealed for post-hoc verification."
+        ),
     }
 
-
-def build_session_audit(session: dict[str, Any], ticks: list[dict[str, Any]],
-                        reveal: bool = False) -> dict[str, Any]:
-    """Audit a live or replay session from its recorded tick tape."""
-    date_str = session.get("tokyo_date", "")
-    d = datetime.fromisoformat(date_str).date()
-    decision_at = cal.at_tokyo(d, time(9, 30))
-    decision_ts = decision_at.timestamp()
-
-    before_rows: list[dict[str, Any]] = []
-    after_rows: list[dict[str, Any]] = []
-    for t in ticks:
-        ts = datetime.fromisoformat(t["ts"])
-        row = {"ts": ts.astimezone(cal.TOKYO).isoformat(), "ts_utc": ts.isoformat(),
-               "price": t["price"], "source": t.get("source") or ""}
-        if ts.timestamp() <= decision_ts:
-            before_rows.append(row)
-        else:
-            after_rows.append(row)
-
-    trade = None
-    for t in session.get("trades", []):
-        if t.get("label") == "T1":
-            trade = t
-            break
-
-    decision: dict[str, Any] = {"ts": decision_at.isoformat(), "basis": "first tick at or before 09:30 Tokyo"}
-    if trade and trade.get("actual_entry"):
-        decision.update({
-            "price": trade.get("entry_mid"),
-            "entry_price_used": trade.get("entry_mid"),
-            "entry_ts": trade.get("actual_entry"),
-            "stop_price": trade.get("stop_price"),
-            "notional_usd": trade.get("notional_usd"),
-            "trade_status": trade.get("status"),
-        })
-    elif before_rows:
-        decision["price"] = before_rows[-1]["price"]
-
-    notes = []
-    if not ticks:
-        notes.append(
-            "No tick tape was recorded for this session (recording starts with this version). "
-            "Only the stored decision points are shown."
+    if reveal:
+        future_candles = []
+        for c in day_candles:
+            t = c.ts_jst.time()
+            if decision_time <= t <= end_time:
+                future_candles.append(
+                    {
+                        "ts_utc": c.ts_utc.isoformat(),
+                        "hm_jst": c.ts_jst.strftime("%H:%M:%S"),
+                        "hm_ist": c.ts_jst.astimezone(IST).strftime("%H:%M:%S"),
+                        "hm_utc": c.ts_utc.astimezone(UTC).strftime("%H:%M:%S"),
+                        "open": c.open,
+                        "high": c.high,
+                        "low": c.low,
+                        "close": c.close,
+                        "bid": c.bid,
+                        "ask": c.ask,
+                        "is_exit_candle": t in (time(9, 55), time(10, 30)),
+                        "note": (
+                            "Exit candle contributes only its open"
+                            if t in (time(9, 55), time(10, 30))
+                            else (
+                                "Entry bar (low checked after open)"
+                                if t == decision_time
+                                else "Interior bar (stop check)"
+                            )
+                        ),
+                    }
+                )
+        bt = run_backtest(
+            dataset=dataset,
+            settings=settings,
+            holidays_path=holidays_path or HOLIDAYS_PATH,
+            include_analysis=False,
+            include_breakeven=False,
+            include_baselines=False,
         )
-    else:
-        notes.append(
-            "Rows are the ticks the engine actually received; the last one at or before 09:30:00 is the "
-            "price it used for the entry."
+        session_match = next(
+            (s for s in bt["sessions"] if s["tokyo_date"] == tokyo_date_str), None
         )
-    if not reveal:
-        notes.append(f"{len(after_rows)} tick(s) after 09:30:00 are hidden. Press 'Reveal the future' to show them.")
+        payload["future_candles"] = future_candles
+        payload["session_outcome"] = session_match
 
-    return {
-        "source": session.get("mode", "live"),
-        "date": date_str,
-        "decision_time": decision_at.isoformat(),
-        "revealed": bool(reveal),
-        "basis": decision.get("basis", ""),
-        "before": before_rows,
-        "decision": decision,
-        "after": after_rows if reveal else [],
-        "after_count": len(after_rows),
-        "notes": notes,
-    }
+    return payload

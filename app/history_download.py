@@ -1,124 +1,120 @@
-"""Download real USD/JPY candles from Twelve Data (feature 7).
+"""Download real USD/JPY 5-minute historical candles from Twelve Data with quality badges."""
 
-Shared by the CLI (`scripts/fetch_history.py`) and the dashboard's "Get real
-history" button. Nothing is synthesised: if the provider returns an error the
-message is passed through unchanged, and only rows the provider actually sent
-are written.
-"""
 from __future__ import annotations
 
-import time
-from datetime import datetime, timedelta
+import csv
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
 
 import httpx
 
-from .config import DATA_DIR
+from app.config import HISTORY_DIR, PAIR, UTC
+from app.csvdata import load_csv_file
 
-URL = "https://api.twelvedata.com/time_series"
-HISTORY_DIR = DATA_DIR / "history"
-
-
-class ProviderError(RuntimeError):
-    """Raised with the provider's own message when the API refuses a request."""
+TD_SERIES_URL = "https://api.twelvedata.com/time_series"
 
 
-def fetch_window(client: httpx.Client, key: str, symbol: str, interval: str,
-                 start: datetime, end: datetime) -> list[dict]:
-    params = {
-        "symbol": symbol,
-        "interval": interval,
-        "start_date": start.strftime("%Y-%m-%d %H:%M:%S"),
-        "end_date": end.strftime("%Y-%m-%d %H:%M:%S"),
-        "timezone": "UTC",
-        "order": "ASC",
-        "outputsize": 5000,
-        "apikey": key,
-    }
-    resp = client.get(URL, params=params, timeout=60)
-    try:
-        data = resp.json()
-    except Exception:
-        raise ProviderError(f"Provider returned non-JSON (HTTP {resp.status_code}): {resp.text[:400]}")
-    if isinstance(data, dict) and data.get("status") == "error":
-        raise ProviderError(f"Twelve Data error {data.get('code')}: {data.get('message')}")
-    return (data or {}).get("values") or []
-
-
-def download(key: str, symbol: str = "USD/JPY", interval: str = "5min",
-             start: str = "2024-01-01", end: str = "2024-03-31",
-             window_days: int = 14, sleep_seconds: float = 8.0,
-             progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
-    """Fetch the range in windows and return CSV rows plus counts."""
+def fetch_twelvedata_history(
+    api_key: str,
+    days: int = 30,
+    output_path: Path | None = None,
+) -> dict:
+    """Fetch USD/JPY 5m bars from Twelve Data and write a labeled CSV."""
+    key = api_key.strip()
     if not key:
-        raise ProviderError("No Twelve Data API key configured (TWELVEDATA_API_KEY).")
-    start_dt = datetime.strptime(start, "%Y-%m-%d")
-    end_dt = datetime.strptime(end, "%Y-%m-%d")
-    if end_dt <= start_dt:
-        raise ValueError("end must be after start")
-    if (end_dt - start_dt).days > 366:
-        raise ValueError("range is limited to one year per request")
+        raise ValueError(
+            "Market data unavailable — add TWELVEDATA_API_KEY to .env and restart to download real history."
+        )
 
-    rows: list[str] = []
-    windows = 0
-    cursor = start_dt
-    with httpx.Client() as client:
-        while cursor < end_dt:
-            window_end = min(cursor + timedelta(days=window_days), end_dt)
-            windows += 1
-            if progress:
-                progress({"message": f"requesting {cursor:%Y-%m-%d} to {window_end:%Y-%m-%d}",
-                          "bars": len(rows), "windows": windows})
-            values = fetch_window(client, key, symbol, interval, cursor, window_end)
-            for v in values:
+    days = max(1, min(365, int(days)))
+    # ~288 five-minute FX bars per trading day
+    target_bars = min(20_000, days * 288)
+    collected: dict[str, dict] = {}
+    end_date: str | None = None
+    max_pages = max(1, (target_bars + 4999) // 5000)
+
+    with httpx.Client(timeout=30.0) as client:
+        for _ in range(max_pages):
+            params: dict[str, str | int] = {
+                "symbol": PAIR,
+                "interval": "5min",
+                "timezone": "UTC",
+                "outputsize": 5000,
+                "order": "ASC",
+                "apikey": key,
+            }
+            if end_date:
+                params["end_date"] = end_date
+            try:
+                resp = client.get(TD_SERIES_URL, params=params)
+            except httpx.HTTPError as exc:
+                raise RuntimeError(f"Twelve Data network error: {exc}") from exc
+
+            if resp.status_code != 200:
+                msg = resp.text.strip()[:240]
                 try:
-                    rows.append(
-                        f"{v['datetime']},{float(v['open']):.3f},{float(v['high']):.3f},"
-                        f"{float(v['low']):.3f},{float(v['close']):.3f}"
-                    )
-                except (KeyError, TypeError, ValueError):
-                    continue
-            cursor = window_end + timedelta(seconds=1)
-            if cursor < end_dt and sleep_seconds > 0:
-                time.sleep(sleep_seconds)
-    if not rows:
-        raise ProviderError("The provider returned no bars for this range - nothing was written.")
-    return {"rows": rows, "bars": len(rows), "windows": windows,
-            "symbol": symbol, "interval": interval, "start": start, "end": end}
+                    body = resp.json()
+                    if isinstance(body, dict) and body.get("message"):
+                        msg = body["message"]
+                except ValueError:
+                    pass
+                raise RuntimeError(f"Twelve Data error {resp.status_code}: {msg}")
 
+            data = resp.json()
+            if isinstance(data, dict) and data.get("status") == "error":
+                raise RuntimeError(
+                    f"Twelve Data error {data.get('code', 'error')}: {data.get('message', 'Unknown error')}"
+                )
 
-def write_csv(path: Path, result: dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    header = [
-        f"# label: REAL {result['symbol']} {result['interval']} data from Twelve Data "
-        f"({result['start']} to {result['end']}, UTC)",
-        "datetime,open,high,low,close",
-    ]
-    path.write_text("\n".join(header + result["rows"]) + "\n", encoding="utf-8")
-    return path
+            values = data.get("values") or []
+            if not values:
+                break
 
+            for row in values:
+                dt_str = row.get("datetime")
+                if dt_str:
+                    collected[dt_str] = row
 
-def default_filename(symbol: str, interval: str, start: str, end: str) -> str:
-    safe = symbol.replace("/", "")
-    return f"{safe}_{interval}_{start}_to_{end}.csv"
+            if len(values) < 5000 or len(collected) >= target_bars:
+                break
+            oldest = values[0].get("datetime")
+            if not oldest or oldest == end_date:
+                break
+            end_date = oldest
 
+    if not collected:
+        raise RuntimeError(
+            "Twelve Data returned no 5-minute USD/JPY bars for the requested range."
+        )
 
-def list_history_files() -> list[dict[str, Any]]:
-    """Downloaded CSVs in data/history with their label line."""
-    out: list[dict[str, Any]] = []
-    if not HISTORY_DIR.exists():
-        return out
-    for path in sorted(HISTORY_DIR.glob("*.csv")):
-        label = ""
-        try:
-            with path.open(encoding="utf-8") as fh:
-                for _ in range(5):
-                    line = fh.readline()
-                    if line.startswith("# label:"):
-                        label = line.split(":", 1)[1].strip()
-                        break
-        except OSError:
-            pass
-        out.append({"name": path.name, "size": path.stat().st_size, "label": label})
-    return out
+    out_file = output_path or (HISTORY_DIR / "usdjpy_5m_twelvedata.csv")
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    with out_file.open("w", encoding="utf-8", newline="") as fh:
+        fh.write(
+            f"# label: Twelve Data USD/JPY 5m (real, fetched {datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')})\n"
+        )
+        writer = csv.writer(fh)
+        writer.writerow(["datetime", "open", "high", "low", "close"])
+        for dt_key in sorted(collected.keys()):
+            r = collected[dt_key]
+            writer.writerow([dt_key, r["open"], r["high"], r["low"], r["close"]])
+
+    dataset = load_csv_file(out_file, input_tz_name="UTC")
+    quality_summary = {"good": 0, "ok": 0, "poor": 0}
+    days_list = []
+    for d_str, q in sorted(dataset.quality_by_date.items(), reverse=True):
+        badge = q["badge"]
+        quality_summary[badge] = quality_summary.get(badge, 0) + 1
+        days_list.append({"tokyo_date": d_str, **q})
+
+    return {
+        "file_path": str(out_file),
+        "label": dataset.label,
+        "total_bars": len(dataset.candles),
+        "date_range": {
+            "start": dataset.start_date.isoformat() if dataset.start_date else None,
+            "end": dataset.end_date.isoformat() if dataset.end_date else None,
+        },
+        "quality_summary": quality_summary,
+        "days": days_list,
+    }

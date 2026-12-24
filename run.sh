@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
-# Start the simulator. First run creates a virtual environment and installs
-# the four dependencies.
 set -euo pipefail
+
 cd "$(dirname "$0")"
 
-PY="${PYTHON:-python3}"
-if [ ! -d .venv ]; then
-  echo "Creating virtual environment in .venv ..."
-  "$PY" -m venv .venv
+if [ ! -d ".venv" ]; then
+  echo "Creating virtual environment in .venv..."
+  python3 -m venv .venv
 fi
-# shellcheck disable=SC1091
-. .venv/bin/activate
-python -m pip install --quiet --upgrade pip
-python -m pip install --quiet -r requirements.txt
 
-if [ ! -f .env ]; then
-  echo "No .env found - copying .env.example (edit it to add your API key)."
+if [ ! -f ".env" ] && [ -f ".env.example" ]; then
   cp .env.example .env
+  echo "Created .env from .env.example. Add TWELVEDATA_API_KEY in .env for live USD/JPY quotes."
 fi
 
-exec python run.py "$@"
+echo "Installing dependencies..."
+.venv/bin/pip install --quiet --upgrade pip
+.venv/bin/pip install --quiet -r requirements.txt
+
+if [ ! -f "sample_data/SYNTHETIC_usdjpy_5m_sample.csv" ]; then
+  echo "Generating synthetic sample CSV..."
+  .venv/bin/python scripts/make_synthetic_sample.py
+fi
+
+echo "Starting Tokyo Fixing Sim at http://127.0.0.1:8770"
+exec .venv/bin/python run.py

@@ -1,12 +1,11 @@
-# Optional market holidays. One date per line, ISO format (YYYY-MM-DD).
-# A settlement date listed here is skipped instead of being traded, and the
+# Optional market holidays — one ISO date (YYYY-MM-DD) per line.
+# A settlement date listed here is skipped instead of traded, and the
 # reason is recorded in the session history.
 #
-# Sessions are ALSO skipped automatically when the data has no candles for the
-# settlement date, so this file only needs dates you know are closed but which
-# still have stray data in your feed.
-#
-# Examples (uncomment and verify against the exchange calendar yourself):
+# Inline comments after a date become part of the recorded skip reason:
 # 2026-01-01  # New Year's Day
-# 2026-01-02  # Tokyo market closed
-# 2026-12-31  # Year-end
+# 2026-01-02  # Japanese bank holiday
+# 2026-12-31  # Year-end bank holiday
+#
+# Dates with no usable price data are skipped automatically, so this file
+# only needs holidays you explicitly want blocked even if stray quotes exist.
