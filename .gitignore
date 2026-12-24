@@ -1,0 +1,16 @@
+# secrets
+.env
+# python
+.venv/
+__pycache__/
+*.pyc
+# local data
+data/tokyo_fixing.sqlite3
+data/tokyo_fixing.sqlite3-wal
+data/tokyo_fixing.sqlite3-shm
+data/history/*.csv
+data/backtests/
+data/uploads/
+# os / editor
+.DS_Store
+*.swp

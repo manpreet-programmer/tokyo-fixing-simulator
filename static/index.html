@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tokyo Fixing Strategy Simulator</title>
+<link rel="stylesheet" href="style.css?v=4">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="mark">TF</div>
+    <div class="brand-text">
+      <h1>Tokyo Fixing Strategy Simulator</h1>
+      <p class="sub">Virtual USD/JPY · Revelio Tokyo Fixing rules · Asia/Tokyo scheduling</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <span class="pill" id="sourcePill" title="Configured market data source">source: …</span>
+    <span class="pill" id="connPill" title="Feed connection state">connecting…</span>
+    <div class="clock">
+      <span id="tokyoClock">--:--:--</span>
+      <small>Tokyo time</small>
+    </div>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="dashboard" role="tab">Dashboard</button>
+  <button class="tab" data-tab="backtest" role="tab">Backtest</button>
+  <button class="tab" data-tab="analysis" role="tab">Analysis</button>
+  <button class="tab" data-tab="history" role="tab">Session history</button>
+  <button class="tab" data-tab="settings" role="tab">Settings</button>
+</nav>
+
+<div id="globalBanner" class="banner hidden"></div>
+
+<main>
+
+  <!-- ================= DASHBOARD ================= -->
+  <section class="tab-panel active" id="panel-dashboard">
+
+    <div class="grid grid-3">
+
+      <article class="card card-market">
+        <header class="card-head">
+          <h2>Market overview</h2>
+          <span class="chip" id="marketStatusChip">—</span>
+        </header>
+        <div class="price-block">
+          <div class="price" id="livePrice">—</div>
+          <div class="price-meta">
+            <span id="priceChange" class="delta">—</span>
+            <span class="muted" id="symbolLabel">USD/JPY</span>
+          </div>
+        </div>
+        <dl class="kv">
+          <div><dt>Quote timestamp</dt><dd id="quoteTime">—</dd></div>
+          <div><dt>Quote age</dt><dd id="quoteAge">—</dd></div>
+          <div><dt>Provider</dt><dd id="providerName">—</dd></div>
+          <div><dt>Transport</dt><dd id="transportName">—</dd></div>
+          <div><dt>Bid / Ask</dt><dd id="bidAsk">midpoint only</dd></div>
+          <div><dt>Tokyo date</dt><dd id="tokyoDate">—</dd></div>
+        </dl>
+        <p class="fine" id="marketDetail">—</p>
+      </article>
+
+      <article class="card card-strategy">
+        <header class="card-head">
+          <h2>Strategy status</h2>
+          <span class="chip chip-state" id="stateChip">—</span>
+        </header>
+        <div class="state-title" id="stateLabel">—</div>
+        <p class="state-detail" id="stateDetail">—</p>
+        <div class="countdown">
+          <div class="cd-value" id="countdownValue">—</div>
+          <div class="cd-label" id="countdownLabel">no scheduled event</div>
+        </div>
+        <ol class="timeline" id="timeline"></ol>
+        <p class="fine" id="settlementNote">—</p>
+      </article>
+
+      <article class="card card-account">
+        <header class="card-head">
+          <h2>Virtual account</h2>
+          <span class="chip" id="accountModeChip">live</span>
+        </header>
+        <div class="balance">
+          <span class="balance-value" id="accountBalance">—</span>
+          <span class="balance-label">USD · no leverage</span>
+        </div>
+        <dl class="kv kv-2">
+          <div><dt>Starting balance</dt><dd id="acctStart">—</dd></div>
+          <div><dt>Total return</dt><dd id="acctReturn">—</dd></div>
+          <div><dt>Today</dt><dd id="acctToday">—</dd></div>
+          <div><dt>Total P/L</dt><dd id="acctTotal">—</dd></div>
+          <div><dt>Sessions</dt><dd id="acctSessions">—</dd></div>
+          <div><dt>Win / loss</dt><dd id="acctWinLoss">—</dd></div>
+        </dl>
+      </article>
+    </div>
+
+    <div class="grid">
+      <article class="card">
+        <header class="card-head">
+          <h2>Live trade monitor</h2>
+          <span class="chip" id="unrealChip">unrealized —</span>
+        </header>
+        <div class="table-wrap">
+          <table class="trades" id="tradeTable">
+            <thead>
+              <tr>
+                <th>Trade</th><th>Status</th><th>Entry</th><th>Entry px</th>
+                <th>Now / exit px</th><th>Stop</th><th>Exit at</th><th>Unrealized / net</th>
+              </tr>
+            </thead>
+            <tbody><tr><td colspan="8" class="empty">No session today.</td></tr></tbody>
+          </table>
+        </div>
+        <p class="fine">All positions are simulated. No brokerage connection exists in this app.</p>
+      </article>
+
+      <article class="card">
+        <header class="card-head"><h2>Session report</h2></header>
+        <div class="report" id="sessionReport">
+          <p class="empty">A report is written when a session completes.</p>
+        </div>
+        <div class="warn-list" id="warnList"></div>
+      </article>
+    </div>
+  </section>
+
+  <!-- ================= BACKTEST ================= -->
+  <section class="tab-panel" id="panel-backtest">
+    <article class="card">
+      <header class="card-head">
+        <h2>Historical backtest</h2>
+        <span class="chip">5-minute or finer USD/JPY candles</span>
+      </header>
+      <div class="form-row">
+        <label class="field">
+          <span>CSV file</span>
+          <input type="file" id="btFile" accept=".csv,text/csv">
+        </label>
+        <label class="field">
+          <span>Timestamps are in</span>
+          <select id="btTz">
+            <option value="UTC" selected>UTC</option>
+            <option value="Asia/Tokyo">Asia/Tokyo</option>
+            <option value="Asia/Kolkata">Asia/Kolkata</option>
+            <option value="Europe/London">Europe/London</option>
+            <option value="America/New_York">America/New_York</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Label (optional)</span>
+          <input type="text" id="btLabel" placeholder="e.g. real 2024 H1 data">
+        </label>
+        <div class="form-actions">
+          <button class="btn primary" id="btRun">Run backtest</button>
+          <button class="btn" id="btSample">Run bundled sample</button>
+          <a class="btn ghost" href="/sample/SYNTHETIC_usdjpy_5m_sample.csv" download>Download sample CSV</a>
+        </div>
+      </div>
+      <p class="fine">
+        Required columns: <code>datetime,open,high,low,close</code> (optionally <code>bid,ask</code>).
+        A <code># label: …</code> comment line is shown as the dataset label. The bundled sample is
+        synthetic test data with no Tokyo-fixing effect; use it to check the software, not the strategy.
+      </p>
+      <div id="btStatus" class="status-line"></div>
+    </article>
+
+    <div id="btResults" class="hidden">
+      <div class="grid grid-4" id="btTiles"></div>
+      <article class="card">
+        <header class="card-head"><h2>Equity curve</h2><span class="chip" id="btPeriod"></span></header>
+        <div id="btChart" class="chart"></div>
+      </article>
+      <div class="grid grid-2">
+        <article class="card">
+          <header class="card-head"><h2>Monthly performance</h2></header>
+          <div class="table-wrap"><table class="trades" id="btMonthly"></table></div>
+        </article>
+        <article class="card">
+          <header class="card-head"><h2>Yearly performance</h2></header>
+          <div class="table-wrap"><table class="trades" id="btYearly"></table></div>
+        </article>
+      </div>
+      <article class="card">
+        <header class="card-head"><h2>Dataset, skipped dates and method</h2></header>
+        <div id="btMeta" class="meta-list"></div>
+      </article>
+    </div>
+  </section>
+
+  <!-- ================= ANALYSIS ================= -->
+  <section class="tab-panel" id="panel-analysis">
+    <article class="card">
+      <header class="card-head">
+        <h2>The six questions</h2>
+        <span class="chip" id="analysisDate"></span>
+      </header>
+      <div class="table-wrap">
+        <table class="trades" id="questionTable">
+          <thead><tr><th>Question</th><th>Live simulation</th><th>Historical backtest</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="fine">
+        Directional hits and profitability are reported separately on purpose: being right about the
+        direction and making money after costs are different things.
+      </p>
+    </article>
+
+    <div class="grid grid-3" id="analysisTiles"></div>
+
+    <article class="card">
+      <header class="card-head"><h2>Verdicts</h2></header>
+      <ul class="verdicts" id="verdictList"></ul>
+      <ul class="caveats" id="caveatList"></ul>
+    </article>
+  </section>
+
+  <!-- ================= HISTORY ================= -->
+  <section class="tab-panel" id="panel-history">
+    <article class="card">
+      <header class="card-head">
+        <h2>Session history</h2>
+        <div class="head-actions">
+          <button class="btn small" data-mode="live">Export live CSV</button>
+          <button class="btn small" data-mode="replay">Export replay CSV</button>
+          <button class="btn small" data-mode="all">Export all CSV</button>
+        </div>
+      </header>
+      <div class="table-wrap">
+        <table class="trades" id="historyTable">
+          <thead>
+            <tr>
+              <th>Tokyo date</th><th>Mode</th><th>State</th>
+              <th>T1 entry</th><th>T1 exit</th><th>T2 entry</th><th>T2 exit</th>
+              <th>Gross</th><th>Costs</th><th>Net</th><th>Balance</th>
+            </tr>
+          </thead>
+          <tbody><tr><td colspan="11" class="empty">No stored sessions yet.</td></tr></tbody>
+        </table>
+      </div>
+      <p class="fine">Stored locally in SQLite; results survive a restart. Click a row for its full report.</p>
+    </article>
+    <article class="card hidden" id="historyDetailCard">
+      <header class="card-head"><h2 id="historyDetailTitle">Session</h2></header>
+      <div class="report" id="historyDetail"></div>
+    </article>
+  </section>
+
+  <!-- ================= SETTINGS ================= -->
+  <section class="tab-panel" id="panel-settings">
+    <div class="grid grid-2">
+      <article class="card">
+        <header class="card-head"><h2>Virtual account &amp; cost assumptions</h2></header>
+        <form id="settingsForm" class="settings-form">
+          <label class="field"><span>Starting balance (USD)</span>
+            <input type="number" step="0.01" min="1" name="starting_balance"></label>
+          <label class="field"><span>Notional fraction of balance (≤ 1.0, no leverage)</span>
+            <input type="number" step="0.01" min="0.01" max="1" name="notional_fraction"></label>
+          <label class="field"><span>Spread assumption (pips, 1 pip = 0.01 JPY)</span>
+            <input type="number" step="0.1" min="0" max="50" name="spread_pips"></label>
+          <label class="field"><span>Estimated slippage (pips, applied on entry and exit)</span>
+            <input type="number" step="0.1" min="0" max="50" name="slippage_pips"></label>
+          <label class="field"><span>Commission per round-turn trade (USD)</span>
+            <input type="number" step="0.01" min="0" max="100" name="commission_usd"></label>
+          <label class="field"><span>Stop loss (%)</span>
+            <input type="number" step="0.05" min="0.05" max="20" name="stop_loss_pct"></label>
+          <div class="form-actions">
+            <button class="btn primary" type="submit">Save settings</button>
+            <span class="status-line" id="settingsStatus"></span>
+          </div>
+        </form>
+        <p class="fine">
+          Settings apply to the next trade. Changing the starting balance does not rewrite past sessions;
+          the current balance is the starting balance plus the net result of completed sessions.
+        </p>
+      </article>
+
+      <article class="card">
+        <header class="card-head"><h2>Data feed</h2></header>
+        <dl class="kv" id="feedInfo"></dl>
+        <div class="form-actions">
+          <button class="btn" id="feedRestart">Restart feed / reconnect</button>
+          <button class="btn danger" id="clearReplay">Clear replay sessions</button>
+        </div>
+        <p class="fine">
+          The provider, API key and polling intervals are set in <code>.env</code> and require a restart
+          of the app. This page cannot invent prices: with no key you will see “market data unavailable”.
+        </p>
+      </article>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <span id="buildStamp">build</span>
+  <span class="sep">·</span>
+  <span>Educational simulation only — no brokerage, no orders, no real money.</span>
+  <span class="sep">·</span>
+  <span>Not investment advice.</span>
+</footer>
+
+<script src="app.js?v=4"></script>
+</body>
+</html>
